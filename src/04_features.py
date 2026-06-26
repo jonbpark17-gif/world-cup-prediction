@@ -34,6 +34,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from team_aliases import canonical_team, ALIASES
+
 ROOT = Path(__file__).resolve().parents[1]
 PROC = ROOT / "data" / "processed"
 EVENTS = PROC / "events.parquet"
@@ -195,13 +197,25 @@ def main():
     sr["result"], sr["points"] = res, pts
     sb["cards"] = sb["yellow_cards"]  # all NaN for SB; keep column present
 
+    # --- canonical names: link the same nation across both sources ---
+    raw_total = len(set(sb.team) | set(sr.team))
+    raw_both = len(set(sb.team) & set(sr.team))
+    for d in (sb, sr):
+        d["team"] = d["team"].map(canonical_team)
+        d["opponent"] = d["opponent"].map(canonical_team)
+    canon_total = len(set(sb.team) | set(sr.team))
+    canon_both = len(set(sb.team) & set(sr.team))
+
+    print(f"[04_features] alias map ({len(ALIASES)} entries):")
+    for raw, canon in sorted(ALIASES.items()):
+        print(f"    {raw!r:24} -> {canon!r}")
+    print(f"[04_features] unique teams: {raw_total} -> {canon_total} "
+          f"(collapsed {raw_total - canon_total})")
+    print(f"[04_features] teams in BOTH sources: {raw_both} -> {canon_both}")
+
     combined = pd.concat([sb[cols], sr[cols]], ignore_index=True)
     combined["date"] = pd.to_datetime(combined["date"])
     combined = add_rolling(combined)
-
-    teams_both = set(sb.team) & set(sr.team)
-    print(f"[04_features] teams appearing in BOTH sources (exact name): "
-          f"{len(teams_both)}")
 
     OUT.parent.mkdir(parents=True, exist_ok=True)
     combined.to_parquet(OUT, index=False)
@@ -216,12 +230,12 @@ def main():
 
     print("\n=== schema ===")
     print(combined.dtypes.to_string())
-    print("\n=== sample rows (a team's first few matches; form is NaN then fills) ===")
+    print("\n=== sample: a NEWLY-LINKED team (South Korea = SB + Korea Republic) ===")
     show = ["source", "date", "team", "opponent", "home_away", "goals_for",
-            "goals_against", "xg_for", "xg_against", "shots", "points",
+            "goals_against", "xg_for", "shots", "points",
             "xg_for_l5", "goals_for_l5", "points_l5"]
-    samp = combined[combined.team == "Argentina"].sort_values("date")
-    print(samp[show].head(8).to_string(index=False))
+    samp = combined[combined.team == "South Korea"].sort_values(["date", "match_id"])
+    print(samp[show].to_string(index=False, max_rows=14))
 
 
 if __name__ == "__main__":
