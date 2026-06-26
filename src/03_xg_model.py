@@ -171,12 +171,16 @@ def main():
     # ---- Fit final (full-data) model and write every shot's xG -------------
     final = build_pipeline().fit(X, y)
     play["xg"] = final.predict_proba(X)[:, 1]
+    # Penalties: geometry computed for reference columns only; xG is the fixed
+    # constant, never the geometric model.
+    pens = geometric_features(pens)
     pens["xg"] = PENALTY_XG
 
     keep = [
         "match_id", "event_id", "competition", "match_date", "team", "player",
-        "period", "minute", "second", "x", "y", "is_penalty", "shot_type",
-        "body_part", "play_pattern", "is_goal", "statsbomb_xg", "xg",
+        "period", "minute", "second", "x", "y", "distance", "angle",
+        "is_penalty", "shot_type", "body_part", "play_pattern", "is_goal",
+        "statsbomb_xg", "xg",
     ]
     out = pd.concat([play, pens], ignore_index=True)[keep].sort_values(
         ["match_id", "period", "minute", "second"]
