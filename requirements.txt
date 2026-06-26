@@ -1,0 +1,15 @@
+# Core data / numeric stack
+pandas
+numpy
+scipy
+statsmodels
+pyarrow          # parquet I/O — every stage caches to parquet
+scikit-learn     # logistic regression for the xG model (stage 03)
+
+# Data sources
+requests         # Sportradar trial REST API (stage 01)
+soccerdata       # FBref / supplementary match-level stats (later)
+
+# Config / plotting
+python-dotenv    # load credentials from .env (never hardcode keys)
+matplotlib       # calibration curves, diagnostics

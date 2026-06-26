@@ -1,0 +1,90 @@
+# CLAUDE.md — World Cup Score Prediction Model
+
+This file is the persistent context for this project. Read it at the start of every session. If a decision here conflicts with something in a single task prompt, follow the task prompt but flag the conflict.
+
+---
+
+## 1. Goal
+
+Predict match scorelines (and tournament outcomes) for international football, ultimately the 2026 World Cup. Output for any fixture: win/draw/loss probabilities, most likely scoreline, and each side's expected goals. Quality is judged by **backtested forecast accuracy**, not by how sophisticated the pipeline looks.
+
+## 2. Core principle
+
+**Every magic number must be earned by backtesting, not assumed.** The blend weight between xG and actual goals, any chaos/variance term, shrinkage strength, home advantage — all are tuned against held-out matches scored with Ranked Probability Score (RPS). If a constant can't be justified by improving out-of-sample RPS, it doesn't go in.
+
+## 3. Pipeline architecture
+
+Independent stages. Each reads a cached input and writes a cached output (parquet). Never re-run an expensive upstream stage to debug a downstream one. Commit to git after each stage works.
+
+```
+world-cup-model/
+  CLAUDE.md
+  .env                 # credentials/keys — gitignored, NEVER committed
+  data/raw/            # untouched downloads
+  data/processed/      # parquet output of each stage
+  src/
+    01_ingest.py       # download + parse raw events -> data/raw
+    02_clean.py        # normalise schema/coords -> processed/events.parquet
+    03_xg_model.py      # fit/apply xG -> processed/shots_xg.parquet
+    04_features.py      # per-team rolling features (tempo, etc.)
+    05_strength.py      # attack/defense ratings (Dixon-Coles + Elo)
+    06_simulate.py      # match + tournament simulation
+    07_evaluate.py      # backtest harness (RPS) — BUILD THIS EARLY
+  tests/
+```
+
+Stage 07 is not last in importance — build a thin version of it as soon as stage 06 produces any prediction, because it's how every other constant gets tuned.
+
+## 4. Hard conventions
+
+- **Caching:** every stage writes parquet to `data/processed/`. Downstream stages read parquet, never re-derive.
+- **Coordinates:** pick ONE canonical pitch (recommend StatsBomb's 120×80) and convert all providers into it in stage 02. Document the transform. Never let two stages assume different coordinate systems.
+- **Credentials:** any API key lives in `.env`, loaded via `python-dotenv`. `.env` is gitignored. Never paste a key into code or chat.
+- **Reproducibility:** seed all RNG. Log the seed used for any simulation run.
+- **Git:** commit after each working stage. Small, named commits.
+
+## 5. Data sources (in priority order)
+
+1. **StatsBomb open data** (GitHub, free, coordinate-level, includes internationals, no account). This is the primary source for event-level data and will be used for the later xG model.
+2. **Sportradar trial data** for match-level stats (shots, goals, fouls, cards). This is the current supplement for match-level coverage, but it does not include shot coordinates, so it will not be used to train or apply the xG model.
+3. **FBref via `soccerdata` / `worldfootballR`** for match-level stats to supplement coverage if needed.
+4. **Paid (Sportradar / Wyscout / Statsbomb full):** only if coverage gaps justify the cost. Requires a human to register, pay, accept terms, and provide an API key — Claude Code cannot do these steps. Code against them only once a key exists in `.env`.
+
+The project will use a two-source split at the start: Sportradar for match-level data and StatsBomb open data for event-level coordinates and xG later. Keep those sources separate in the pipeline and do not assume shot coordinates exist in the Sportradar feed.
+
+Confirm which competitions are actually obtainable before finalising the schema. Don't design around data you haven't secured.
+
+## 6. Modelling decisions (the important ones)
+
+These override the original informal plan where they differ. Reasons are given so they aren't "corrected" back later.
+
+- **Cross-competition strength → Elo, not tempo.** Time between shots is NOT competition difficulty; fast end-to-end games usually signal weak defending (i.e. weaker competition), so a tempo-based difficulty factor can invert the truth. Instead, maintain an international Elo rating updated on all matches across all competitions. Shared opponents/friendlies link the competitions onto one scale. FIFA rank may be used as a *prior* only.
+
+- **Attack/defense ratings → Dixon-Coles by maximum likelihood, not hand-weighted buckets.** Estimate each team's attack and defense parameters directly from goals (or xG) with a home-advantage term. This yields the λ values the Poisson needs, for free, and beats arbitrary metric weighting. The original "attack column vs defense column" metrics are kept as *features that shrink estimates toward priors* — essential because international teams play few matches — not as the final score.
+
+- **Draw inflation → Dixon-Coles low-score correction (rho/tau).** Independent Poissons under-predict 0-0 and 1-1. Use the DC correlation term. A properly fit model may need far less manual "chaos" than MATCH_CHAOS=0.05.
+
+- **Home advantage is mandatory.** One of the largest, most reliable effects in football. 2026 is hosted by USA/Canada/Mexico — most games neutral, three hosts not. Include a venue term from the start.
+
+- **Single match → closed form. Tournament → Monte Carlo.** For one fixture, the scoreline distribution is the outer product of two Poisson PMFs — exact and instant, no 20k sims needed. Reserve Monte Carlo for group tables and knockout brackets where paths must be simulated.
+
+## 7. xG model rules (stage 03)
+
+- Needs a **labelled training set** of historical shots with goal/no-goal outcomes to fit logistic coefficients. You cannot derive coefficients from coordinates alone.
+- Baseline features: distance, angle, y-coordinate. High-value additions if available: **body part** (head/foot), **shot type**, **open play vs set piece**.
+- **Penalties are handled separately** with a fixed value (~0.76 xG). Never run them through the distance/angle math — geometry mis-values them badly.
+- Validate the xG model on its own (log-loss / calibration curve) before trusting it downstream.
+
+## 8. Blending actual goals into xG
+
+Sound in spirit — xG misses finishing skill and luck. But the weight (the plan's "25%") is **found by backtest search**, not assumed. There is a real optimum; once stage 07 exists, sweep it.
+
+## 9. Anti-patterns (do NOT do these)
+
+- Don't use tempo / seconds-between-shots as a competition-difficulty signal (see §6).
+- Don't hardcode 25%, 0.05, or any weight without a backtest justifying it.
+- Don't run 20,000 sims for a single match.
+- Don't push penalties through the geometric xG model.
+- Don't recompute xG or re-scrape inside a downstream stage.
+- Don't commit `.env` or any key.
+- Don't assume paid-source access that hasn't been secured.
