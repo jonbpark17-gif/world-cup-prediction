@@ -1,32 +1,279 @@
 """
-Stage 06 — Simulation
+Stage 06 — Simulation  [StatsBomb + Sportradar ratings]
 
-Match and tournament predictions.
+Two modes (CLAUDE.md §6):
 
-Modelling decisions (CLAUDE.md §6):
-  - SINGLE MATCH -> closed form. Compute lambda_home, lambda_away from ratings
-    (+ home term + backtested xG/goals blend), then the outer-product Poisson
-    grid WITH the Dixon-Coles low-score correction. Exact and instant — do NOT
-    run 20k sims for one fixture.
-  - TOURNAMENT -> Monte Carlo (~20k) over groups + knockouts. Seed all RNG and
-    log the seed (CLAUDE.md §4).
+  SINGLE MATCH -> CLOSED FORM. lambda_home/away come from the Dixon-Coles
+  ratings blended with a goals-ratio expectation (the tunable xG/goals blend,
+  CLAUDE.md §8). The scoreline distribution is the outer product of the two
+  marginal goal PMFs WITH the DC low-score correction — exact and instant, no
+  Monte Carlo. Overdispersion (MATCH_CHAOS) is applied closed-form via a
+  Negative-Binomial marginal (chaos=0 => exact Poisson), so it still moves the
+  W/D/L and can be tuned on single-match RPS in Stage 7.
 
-Input:
-  - data/processed/team_strength.parquet
+  TOURNAMENT -> MONTE CARLO (~20k) over groups + knockouts, RNG seeded and the
+  seed logged. Lower-rated teams get extra goal variance so upsets occur.
 
-Output:
-  - per-fixture win/draw/loss probabilities + scoreline grid + expected goals
-  - tournament outcome distribution (advancement / win probabilities)
+Tunable knobs (NOT hardcoded magic — swept in Stage 7 against RPS):
+  - BLEND_W    : weight on the xG/DC model vs the goals-ratio model.
+  - MATCH_CHAOS: marginal overdispersion / upset variance.
 
-Done when: a single fixture returns probabilities + scoreline grid instantly,
-and a full-tournament run gives stable win probabilities across seeds.
+lambda_home = BLEND_W * lambda_dc + (1-BLEND_W) * lambda_goalsratio
+  lambda_dc        = exp(intercept + atk_h - def_a + home_adv * home_active)
+  lambda_goalsratio= mu * (gf_rate_h) * (ga_rate_a) * home_mult
+
+Input:  data/processed/team_strength.parquet, team_match_features.parquet,
+        strength_params.json
 """
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from scipy.stats import poisson, nbinom
+
+ROOT = Path(__file__).resolve().parents[1]
+PROC = ROOT / "data" / "processed"
+STRENGTH = PROC / "team_strength.parquet"
+FEATURES = PROC / "team_match_features.parquet"
+PARAMS = PROC / "strength_params.json"
+
+# --- TUNABLE (placeholder defaults; swept in Stage 7) ---
+BLEND_W = 0.7          # xG/DC model weight; (1-BLEND_W) on goals-ratio model
+MATCH_CHAOS = 0.0      # marginal overdispersion (0 = exact DC-Poisson)
+# --- structural ---
+MAX_GOALS = 12         # scoreline grid truncation
+UPSET_VAR = 0.6        # tournament: extra dispersion per 400 Elo of deficit
+DEFAULT_SEED = 20260611
+
+
+# ----------------------------- model context --------------------------------
+def load_context():
+    s = pd.read_parquet(STRENGTH).set_index("team")
+    params = json.loads(PARAMS.read_text())["fitted"]
+    f = pd.read_parquet(FEATURES)
+    mu = float(f["goals_for"].mean())
+    gf = f.groupby("team")["goals_for"].mean()
+    ga = f.groupby("team")["goals_against"].mean()
+    ctx = {
+        "atk": s["attack"].to_dict(),
+        "def": s["defense"].to_dict(),
+        "elo": s["elo"].to_dict(),
+        "home_adv": float(params["home_adv"]),
+        "rho": float(params["rho"]),
+        "intercept": float(params["intercept"]),
+        "mu": mu,
+        "gf_rate": (gf / mu).clip(lower=0.2).to_dict(),
+        "ga_rate": (ga / mu).clip(lower=0.2).to_dict(),
+    }
+    return ctx
+
+
+def lambdas(ctx, home, away, neutral=True, blend=BLEND_W):
+    """Blended expected goals for both sides."""
+    ha = 0.0 if neutral else ctx["home_adv"]
+    dc_h = np.exp(ctx["intercept"] + ctx["atk"][home] - ctx["def"][away] + ha)
+    dc_a = np.exp(ctx["intercept"] + ctx["atk"][away] - ctx["def"][home])
+    home_mult = np.exp(0.0 if neutral else ctx["home_adv"])
+    gr_h = ctx["mu"] * ctx["gf_rate"][home] * ctx["ga_rate"][away] * home_mult
+    gr_a = ctx["mu"] * ctx["gf_rate"][away] * ctx["ga_rate"][home]
+    lh = blend * dc_h + (1 - blend) * gr_h
+    la = blend * dc_a + (1 - blend) * gr_a
+    return float(lh), float(la)
+
+
+def marginal_pmf(lam, chaos, n=MAX_GOALS):
+    """Goal-count PMF over 0..n: Poisson if chaos==0, else Negative-Binomial
+    with var = lam + chaos*lam^2 (overdispersion)."""
+    k = np.arange(n + 1)
+    if chaos <= 0:
+        p = poisson.pmf(k, lam)
+    else:
+        r = 1.0 / chaos                      # size; var = lam + lam^2/r
+        prob = r / (r + lam)
+        p = nbinom.pmf(k, r, prob)
+    p[-1] += max(0.0, 1.0 - p.sum())          # fold the truncated tail into n
+    return p
+
+
+def score_grid(ctx, lh, la, chaos=MATCH_CHAOS):
+    """Outer-product scoreline grid with the Dixon-Coles low-score correction."""
+    ph = marginal_pmf(lh, chaos)
+    pa = marginal_pmf(la, chaos)
+    grid = np.outer(ph, pa)
+    rho = ctx["rho"]
+    grid[0, 0] *= 1.0 - lh * la * rho
+    grid[0, 1] *= 1.0 + lh * rho
+    grid[1, 0] *= 1.0 + la * rho
+    grid[1, 1] *= 1.0 - rho
+    grid = np.clip(grid, 0.0, None)
+    grid /= grid.sum()
+    return grid
+
+
+def summarize(grid):
+    n = grid.shape[0] - 1
+    p_home = np.tril(grid, -1).sum()    # home goals > away goals
+    p_draw = np.trace(grid)
+    p_away = np.triu(grid, 1).sum()
+    i, j = np.unravel_index(np.argmax(grid), grid.shape)
+    idx = np.arange(n + 1)
+    xg_home = float((grid.sum(axis=1) * idx).sum())
+    xg_away = float((grid.sum(axis=0) * idx).sum())
+    return {
+        "p_home": float(p_home), "p_draw": float(p_draw), "p_away": float(p_away),
+        "most_likely": (int(i), int(j)), "ml_prob": float(grid[i, j]),
+        "xg_home": xg_home, "xg_away": xg_away,
+    }
+
+
+def predict_match(ctx, home, away, neutral=True, blend=BLEND_W, chaos=MATCH_CHAOS):
+    lh, la = lambdas(ctx, home, away, neutral, blend)
+    grid = score_grid(ctx, lh, la, chaos)
+    out = summarize(grid)
+    out.update({"home": home, "away": away, "neutral": neutral,
+                "lambda_home": lh, "lambda_away": la, "grid": grid})
+    return out
+
+
+def print_prediction(r, top=7):
+    print(f"\n=== {r['home']} vs {r['away']}  "
+          f"({'neutral' if r['neutral'] else r['home']+' at home'}) ===")
+    print(f"  expected goals : {r['home']} {r['lambda_home']:.2f}  -  "
+          f"{r['lambda_away']:.2f} {r['away']}")
+    print(f"  W / D / L      : {r['p_home']*100:5.1f}%  {r['p_draw']*100:5.1f}%  "
+          f"{r['p_away']*100:5.1f}%   ({r['home']} / draw / {r['away']})")
+    ml = r["most_likely"]
+    print(f"  most likely    : {r['home']} {ml[0]}-{ml[1]} {r['away']}  "
+          f"({r['ml_prob']*100:.1f}%)")
+    print(f"\n  scoreline grid (rows={r['home']} goals, cols={r['away']} goals, %):")
+    g = r["grid"]
+    header = "        " + "".join(f"{j:>6}" for j in range(top))
+    print(header)
+    for i in range(top):
+        row = "".join(f"{g[i, j]*100:6.2f}" for j in range(top))
+        print(f"   {i:>3} |{row}")
+
+
+# ----------------------------- tournament MC --------------------------------
+def _sample_goals(rng, lam, chaos):
+    if chaos <= 0:
+        return rng.poisson(lam)
+    r = 1.0 / chaos
+    prob = r / (r + lam)
+    return rng.negative_binomial(r, prob)
+
+
+def simulate_match_mc(ctx, rng, home, away, neutral=True, knockout=False,
+                      blend=BLEND_W, chaos=MATCH_CHAOS):
+    lh, la = lambdas(ctx, home, away, neutral, blend)
+    # weaker side gets extra variance -> more upsets
+    eh, ea = ctx["elo"][home], ctx["elo"][away]
+    ch_h = chaos * (1 + UPSET_VAR * max(0.0, (ea - eh) / 400.0))
+    ch_a = chaos * (1 + UPSET_VAR * max(0.0, (eh - ea) / 400.0))
+    gh = _sample_goals(rng, lh, ch_h)
+    ga = _sample_goals(rng, la, ch_a)
+    if gh > ga:
+        return home, gh, ga
+    if ga > gh:
+        return away, gh, ga
+    if knockout:  # resolve draw by Elo-weighted coin (ET/penalties proxy)
+        p_home = 1.0 / (1.0 + 10 ** ((ea - eh) / 400.0))
+        return (home if rng.random() < p_home else away), gh, ga
+    return None, gh, ga  # group-stage draw
+
+
+def simulate_group(ctx, rng, teams):
+    pts = {t: 0 for t in teams}
+    gd = {t: 0 for t in teams}
+    for i in range(len(teams)):
+        for j in range(i + 1, len(teams)):
+            w, gh, ga = simulate_match_mc(ctx, rng, teams[i], teams[j], neutral=True)
+            gd[teams[i]] += gh - ga
+            gd[teams[j]] += ga - gh
+            if w is None:
+                pts[teams[i]] += 1; pts[teams[j]] += 1
+            else:
+                pts[w] += 3
+    rank = sorted(teams, key=lambda t: (pts[t], gd[t], rng.random()), reverse=True)
+    return rank  # standings order
+
+
+def simulate_tournament(ctx, groups, n_sims=20000, seed=DEFAULT_SEED):
+    """Groups (top 2 advance) -> single-elim knockout. Returns advancement /
+    title probabilities. RNG seeded; seed is returned for logging."""
+    rng = np.random.default_rng(seed)
+    teams = [t for g in groups for t in g]
+    champ = {t: 0 for t in teams}
+    finalist = {t: 0 for t in teams}
+    for _ in range(n_sims):
+        qualifiers = []
+        for g in groups:
+            standings = simulate_group(ctx, rng, g)
+            qualifiers.append(standings[:2])  # winner, runner-up
+        # seed knockout: A1 vs B2, B1 vs A2, ... (cross pairing)
+        bracket = []
+        for a in range(0, len(qualifiers), 2):
+            if a + 1 < len(qualifiers):
+                bracket += [qualifiers[a][0], qualifiers[a + 1][1],
+                            qualifiers[a + 1][0], qualifiers[a][1]]
+            else:
+                bracket += qualifiers[a]
+        round_teams = bracket
+        final_pair = None
+        while len(round_teams) > 1:
+            nxt = []
+            for a in range(0, len(round_teams), 2):
+                w, _, _ = simulate_match_mc(ctx, rng, round_teams[a],
+                                            round_teams[a + 1], neutral=True,
+                                            knockout=True)
+                nxt.append(w)
+            if len(round_teams) == 2:
+                final_pair = round_teams
+            round_teams = nxt
+        if final_pair:
+            for t in final_pair:
+                finalist[t] += 1
+        champ[round_teams[0]] += 1
+    res = pd.DataFrame({
+        "team": teams,
+        "p_title": [champ[t] / n_sims for t in teams],
+        "p_final": [finalist[t] / n_sims for t in teams],
+    }).sort_values("p_title", ascending=False).reset_index(drop=True)
+    return res, seed
 
 
 def main():
-    print("[06_simulate] stub — see docstring for the I/O contract.")
-    print("  TODO: closed-form Poisson+DC grid for one match")
-    print("  TODO: seeded Monte Carlo for the tournament")
+    ctx = load_context()
+    print(f"[06_simulate] loaded {len(ctx['atk'])} teams | "
+          f"BLEND_W={BLEND_W} MATCH_CHAOS={MATCH_CHAOS} "
+          f"(home_adv={ctx['home_adv']:.3f}, rho={ctx['rho']:.3f})")
+
+    # --- single-match closed form: France vs Brazil (neutral WC venue) ---
+    r = predict_match(ctx, "France", "Brazil", neutral=True)
+    print_prediction(r)
+    print(f"\n  grid sums to {r['grid'].sum():.6f} (sanity: ~1.0)")
+
+    # --- tournament MC engine: compact illustrative demo (NOT the official draw) ---
+    groups = [
+        ["France", "Uruguay", "Japan", "Senegal"],
+        ["Brazil", "Croatia", "Morocco", "South Korea"],
+        ["Spain", "Netherlands", "Iran", "United States"],
+        ["Argentina", "Germany", "Australia", "Norway"],
+    ]
+    res, seed = simulate_tournament(ctx, groups, n_sims=20000, seed=DEFAULT_SEED)
+    print(f"\n=== Tournament MC demo (16 teams, 20k sims, seed={seed}) ===")
+    print("  NOTE: illustrative groups, not the official 2026 draw.")
+    print(res.head(8).assign(
+        p_title=lambda d: (d.p_title * 100).round(1),
+        p_final=lambda d: (d.p_final * 100).round(1)).to_string(index=False))
+
+    # cross-seed stability check
+    res2, _ = simulate_tournament(ctx, groups, n_sims=20000, seed=DEFAULT_SEED + 1)
+    merged = res.merge(res2, on="team", suffixes=("", "_2"))
+    max_drift = (merged.p_title - merged.p_title_2).abs().max()
+    print(f"  cross-seed max |delta p_title| = {max_drift*100:.2f}%  (stable if small)")
 
 
 if __name__ == "__main__":
