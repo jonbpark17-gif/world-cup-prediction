@@ -42,6 +42,8 @@ PARAMS = PROC / "strength_params.json"
 # --- TUNABLE (placeholder defaults; swept in Stage 7) ---
 BLEND_W = 0.7          # xG/DC model weight; (1-BLEND_W) on goals-ratio model
 MATCH_CHAOS = 0.0      # marginal overdispersion (0 = exact DC-Poisson)
+GOALS_RATE_PSEUDO = 10.0   # EB shrink of goals-ratio rates toward league average
+GOALS_RATE_CAP = 2.0       # hard cap so silo thrashings can't dominate
 # --- structural ---
 MAX_GOALS = 12         # scoreline grid truncation
 UPSET_VAR = 0.6        # tournament: extra dispersion per 400 Elo of deficit
@@ -54,8 +56,15 @@ def load_context():
     params = json.loads(PARAMS.read_text())["fitted"]
     f = pd.read_parquet(FEATURES)
     mu = float(f["goals_for"].mean())
-    gf = f.groupby("team")["goals_for"].mean()
-    ga = f.groupby("team")["goals_against"].mean()
+    # Empirical-Bayes shrink each team's goals-for/against rate toward the league
+    # average by match count, so few-match silo thrashings (e.g. Norway's 4.6/game
+    # vs minnows) don't inflate the goals-ratio term. Pseudo-count is tunable.
+    n = f.groupby("team").size()
+    sgf = f.groupby("team")["goals_for"].sum()
+    sga = f.groupby("team")["goals_against"].sum()
+    b = GOALS_RATE_PSEUDO
+    gf_rate = (((sgf + b * mu) / (n + b)) / mu).clip(0.3, GOALS_RATE_CAP)
+    ga_rate = (((sga + b * mu) / (n + b)) / mu).clip(0.3, GOALS_RATE_CAP)
     ctx = {
         "atk": s["attack"].to_dict(),
         "def": s["defense"].to_dict(),
@@ -64,8 +73,8 @@ def load_context():
         "rho": float(params["rho"]),
         "intercept": float(params["intercept"]),
         "mu": mu,
-        "gf_rate": (gf / mu).clip(lower=0.2).to_dict(),
-        "ga_rate": (ga / mu).clip(lower=0.2).to_dict(),
+        "gf_rate": gf_rate.to_dict(),
+        "ga_rate": ga_rate.to_dict(),
     }
     return ctx
 
@@ -256,16 +265,16 @@ def main():
     print(f"\n  grid sums to {r['grid'].sum():.6f} (sanity: ~1.0)")
 
     # --- tournament MC engine: compact illustrative demo (NOT the official draw) ---
-    groups = [
-        ["France", "Uruguay", "Japan", "Senegal"],
-        ["Brazil", "Croatia", "Morocco", "South Korea"],
-        ["Spain", "Netherlands", "Iran", "United States"],
-        ["Argentina", "Germany", "Australia", "Norway"],
+    groups = [  # illustrative pots (one strong seed each), not the official draw
+        ["France", "Brazil", "Croatia", "South Korea"],
+        ["Spain", "Germany", "Uruguay", "Senegal"],
+        ["Argentina", "Netherlands", "Morocco", "Australia"],
+        ["England", "Portugal", "Japan", "Norway"],
     ]
     res, seed = simulate_tournament(ctx, groups, n_sims=20000, seed=DEFAULT_SEED)
     print(f"\n=== Tournament MC demo (16 teams, 20k sims, seed={seed}) ===")
     print("  NOTE: illustrative groups, not the official 2026 draw.")
-    print(res.head(8).assign(
+    print(res.head(10).assign(
         p_title=lambda d: (d.p_title * 100).round(1),
         p_final=lambda d: (d.p_final * 100).round(1)).to_string(index=False))
 

@@ -50,14 +50,33 @@ FIFA_RANKING = ROOT / "data" / "raw" / "fifa_ranking_2026-06-11.csv"
 
 # --- TUNABLE knobs: placeholder defaults, to be swept in Stage 7 (NOT magic) ---
 DECAY_HALFLIFE_DAYS = 540.0    # ~18 months; recency weighting half-life
-SHRINK_STRENGTH = 1.0          # ridge pull toward feature priors
-PRIOR_PSEUDOCOUNT = 5.0        # empirical-Bayes pseudo-matches for the prior
+SHRINK_STRENGTH = 20.0         # ridge pull of attack/defense toward the prior
+PRIOR_PSEUDOCOUNT = 5.0        # empirical-Bayes pseudo-matches for the feature prior
 ELO_K = 30.0                   # Elo update size
 ELO_HOME_ADV = 60.0            # Elo points for a non-neutral home side
 FIFA_PRIOR_STRENGTH = 1.0      # how strongly FIFA rank anchors initial Elo (0=off)
+DC_FIFA_PRIOR_WEIGHT = 0.85    # FIFA vs feature blend in the DC attack/def prior
+DC_PRIOR_GAIN = 0.40           # log-rating units per 1 SD of FIFA strength
 ELO_BASE = 1500.0              # Elo scale centre
 # --- fixed identifiability constant (a constraint, not a tunable number) ---
 GAUGE = 100.0                  # pins sum(attack)=sum(defense)=0
+
+
+def fifa_ad_prior(teams, gain=DC_PRIOR_GAIN):
+    """FIFA-implied attack/defense prior: a stronger nation (higher FIFA points)
+    should both score more and concede less, so its standardized FIFA strength
+    z maps symmetrically to an attack and a defense prior (gain * z each).
+    This anchors the DC ratings across confederations the way the Elo prior does.
+    """
+    fifa = pd.read_csv(FIFA_RANKING)
+    pts = {canonical_team(t): p for t, p in zip(fifa["team"], fifa["points"])}
+    vals = np.array([pts.get(t, np.nan) for t in teams], dtype=float)
+    have = ~np.isnan(vals)
+    mean = vals[have].mean()
+    std = vals[have].std()
+    z = np.where(have, (vals - mean) / std, 0.0)
+    z = np.nan_to_num(z)
+    return gain * z, gain * z  # (attack_prior, defense_prior)
 
 
 def load_fifa_prior(teams, strength=FIFA_PRIOR_STRENGTH, base=ELO_BASE):
@@ -217,8 +236,17 @@ def main():
     print(f"[05_strength] FIFA prior: {n_matched}/{len(teams)} teams anchored "
           f"(strength={FIFA_PRIOR_STRENGTH})")
     elo = compute_elo(matches, teams, fifa_prior=fifa_init)
-    pa, pdf, n, overall = build_priors(df, teams)
-    fit = fit_dixon_coles(matches, teams, pa, pdf, overall)
+
+    # DC attack/defense prior = blend of EB feature prior and FIFA-implied prior,
+    # so few-match / confederation-silo teams are anchored to FIFA strength.
+    eb_pa, eb_pd, n, overall = build_priors(df, teams)
+    fa, fd = fifa_ad_prior(teams)
+    w = DC_FIFA_PRIOR_WEIGHT
+    pa = (1 - w) * eb_pa + w * fa
+    pdf = (1 - w) * eb_pd + w * fd
+    pa -= pa.mean(); pdf -= pdf.mean()
+    print(f"[05_strength] DC prior: FIFA weight={w}, shrink={SHRINK_STRENGTH}")
+    fit = fit_dixon_coles(matches, teams, pa, pdf, overall, shrink=SHRINK_STRENGTH)
     print(f"[05_strength] DC fit converged={fit['converged']}  "
           f"home_adv={fit['home_adv']:.3f}  rho={fit['rho']:.3f}  "
           f"intercept={fit['intercept']:.3f}")
@@ -246,6 +274,8 @@ def main():
             "prior_pseudocount": PRIOR_PSEUDOCOUNT,
             "elo_k": ELO_K, "elo_home_adv": ELO_HOME_ADV,
             "fifa_prior_strength": FIFA_PRIOR_STRENGTH,
+            "dc_fifa_prior_weight": DC_FIFA_PRIOR_WEIGHT,
+            "dc_prior_gain": DC_PRIOR_GAIN,
         },
         "fifa_prior_source": FIFA_RANKING.name,
         "fitted": {"home_adv": fit["home_adv"], "rho": fit["rho"],
