@@ -27,6 +27,13 @@ ALIASES = {
     "Turkiye": "Türkiye",
     # --- StatsBomb-only cleanups (no SR counterpart yet) ---
     "Cape Verde Islands": "Cape Verde",
+    # --- FIFA-ranking spellings -> our canonical names (Stage 5 prior) ---
+    "USA": "United States",
+    "Cabo Verde": "Cape Verde",
+    "Republic of Ireland": "Ireland",
+    "Kyrgyz Republic": "Kyrgyzstan",
+    "Hong Kong China": "Hong Kong",
+    "The Gambia": "Gambia",
 }
 
 

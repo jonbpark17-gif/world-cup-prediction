@@ -39,11 +39,14 @@ import pandas as pd
 from scipy.special import gammaln
 from scipy.optimize import minimize
 
+from team_aliases import canonical_team
+
 ROOT = Path(__file__).resolve().parents[1]
 PROC = ROOT / "data" / "processed"
 FEATURES = PROC / "team_match_features.parquet"
 OUT = PROC / "team_strength.parquet"
 PARAMS_OUT = PROC / "strength_params.json"
+FIFA_RANKING = ROOT / "data" / "raw" / "fifa_ranking_2026-06-11.csv"
 
 # --- TUNABLE knobs: placeholder defaults, to be swept in Stage 7 (NOT magic) ---
 DECAY_HALFLIFE_DAYS = 540.0    # ~18 months; recency weighting half-life
@@ -51,8 +54,28 @@ SHRINK_STRENGTH = 1.0          # ridge pull toward feature priors
 PRIOR_PSEUDOCOUNT = 5.0        # empirical-Bayes pseudo-matches for the prior
 ELO_K = 30.0                   # Elo update size
 ELO_HOME_ADV = 60.0            # Elo points for a non-neutral home side
+FIFA_PRIOR_STRENGTH = 1.0      # how strongly FIFA rank anchors initial Elo (0=off)
+ELO_BASE = 1500.0              # Elo scale centre
 # --- fixed identifiability constant (a constraint, not a tunable number) ---
 GAUGE = 100.0                  # pins sum(attack)=sum(defense)=0
+
+
+def load_fifa_prior(teams, strength=FIFA_PRIOR_STRENGTH, base=ELO_BASE):
+    """FIFA-ranking points -> initial Elo, centred on my teams and scaled by
+    `strength` (the tunable confederation-anchoring knob; 0 = no prior).
+
+    FIFA points are already on an Elo-like scale, so they seed Elo directly:
+    init_i = base + strength * (points_i - mean_points_over_my_teams).
+    """
+    fifa = pd.read_csv(FIFA_RANKING)
+    pts = {canonical_team(t): p for t, p in zip(fifa["team"], fifa["points"])}
+    have = [t for t in teams if t in pts]
+    centre = float(np.mean([pts[t] for t in have])) if have else base
+    init = {}
+    for t in teams:
+        p = pts.get(t, centre)  # unmatched team -> neutral (no nudge)
+        init[t] = base + strength * (p - centre)
+    return init, len(have)
 
 
 def reconstruct_matches(df: pd.DataFrame) -> pd.DataFrame:
@@ -190,7 +213,10 @@ def main():
     print(f"[05_strength] {len(matches)} matches, {len(teams)} teams "
           f"({int(matches.has_xg.sum())} with xG, {int((~matches.has_xg).sum())} goals-only)")
 
-    elo = compute_elo(matches, teams)
+    fifa_init, n_matched = load_fifa_prior(teams)
+    print(f"[05_strength] FIFA prior: {n_matched}/{len(teams)} teams anchored "
+          f"(strength={FIFA_PRIOR_STRENGTH})")
+    elo = compute_elo(matches, teams, fifa_prior=fifa_init)
     pa, pdf, n, overall = build_priors(df, teams)
     fit = fit_dixon_coles(matches, teams, pa, pdf, overall)
     print(f"[05_strength] DC fit converged={fit['converged']}  "
@@ -219,7 +245,9 @@ def main():
             "shrink_strength": SHRINK_STRENGTH,
             "prior_pseudocount": PRIOR_PSEUDOCOUNT,
             "elo_k": ELO_K, "elo_home_adv": ELO_HOME_ADV,
+            "fifa_prior_strength": FIFA_PRIOR_STRENGTH,
         },
+        "fifa_prior_source": FIFA_RANKING.name,
         "fitted": {"home_adv": fit["home_adv"], "rho": fit["rho"],
                    "intercept": fit["intercept"], "overall_rate": overall,
                    "converged": fit["converged"]},
