@@ -77,7 +77,7 @@ These override the original informal plan where they differ. Reasons are given s
 
 ## 8. Blending actual goals into xG
 
-Sound in spirit — xG misses finishing skill and luck. But the weight (the plan's "25%") is **found by backtest search**, not assumed. There is a real optimum; once stage 07 exists, sweep it.
+Sound in spirit — xG misses finishing skill and luck. But the weight (the plan's "25%") is **found by backtest search**, not assumed. There is a real optimum; once stage 07 exists, sweep it. **Resolved by the Stage 7 finals backtest (see §10):** when coordinate xG is present, the goals-ratio blend *hurts* — use pure Dixon-Coles (blend=1.0); keep the blend only on the no-xG (qualifier) path. This is now the Stage 6 default (`effective_blend`).
 
 ## 9. Anti-patterns (do NOT do these)
 
@@ -88,3 +88,12 @@ Sound in spirit — xG misses finishing skill and luck. But the weight (the plan
 - Don't recompute xG or re-scrape inside a downstream stage.
 - Don't commit `.env` or any key.
 - Don't assume paid-source access that hasn't been secured.
+
+## 10. Validation verdict (honest, recorded — do not overstate)
+
+Measured by out-of-sample RPS vs a naive FIFA-rank logit baseline (`src/07_evaluate.py`). State these plainly; do not "correct" them back to the optimistic single-split figure.
+
+- **Qualifiers (no xG): the model only TIES the FIFA baseline.** Walk-forward / rolling-origin RPS ≈ +0.1% (match-weighted), i.e. no skill. The earlier single-split +2.4% was **test-set-optimistic** — its tuner picked constants on the same block it scored. This test never exercises the xG model (Sportradar has no coordinates).
+- **Finals (xG actually used): a small POSITIVE lean, but NOT statistically significant.** Held-out tournament rolling-origin (4 folds, 250 matches; only 2 folds — 147 matches — are genuinely xG-informative, i.e. ≥60% of test teams have prior finals xG). Pure-DC vs baseline: **+2.4%** (all 250) / **+1.7%** (147 informative). Paired bootstrap 95% CI **straddles zero** both ways; P(model better) = 0.85 (all) / 0.70 (informative). So: *probably at least as good as FIFA rank on finals, possibly modestly better — not proven.* Per-fold is inconsistent (the highest-overlap fold, WC2022, the model loses; the biggest "win", AFCON2023, is prior-dominated so not actually xG-driven).
+- **One finding survives and is actioned:** on finals, **pure DC (blend=1.0) beats the blended config** (blend=0.7 ties/loses) — now the Stage 6 default when xG is present (§8, `effective_blend`).
+- **The one real lever for improvement: more finals coverage** (more tournaments, less confederation-clustering), judged by *this same* finals backtest (`python src/07_evaluate.py --finals`). Re-tuning the existing knobs is exhausted; new predictive signal is what's needed. Reports: `data/processed/stage7_walkforward.json`, `stage7_finals.json`.
