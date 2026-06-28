@@ -339,13 +339,121 @@ def run_single_split():
     return report
 
 
+# ----------------------------- finals (xG) backtest -------------------------
+# The qualifier walk-forward never exercises Stage 3: Sportradar has no
+# coordinates, so those DC ratings are goals-fit. ONLY StatsBomb finals carry
+# xG, so a held-out finals backtest is the one test that measures the xG work.
+# Finals are tournament-clustered, so we roll the origin tournament-by-tournament.
+FINALS_WINDOWS = [
+    ("Euro2020",      "2021-06-01", "2021-08-01"),
+    ("WC2022",        "2022-11-01", "2023-01-01"),
+    ("AFCON2023",     "2024-01-01", "2024-03-01"),
+    ("Copa+Euro2024", "2024-06-01", "2024-08-01"),
+]
+FINALS_INFORMATIVE_FRAC = 0.6   # >= this share of test teams with prior finals xG
+
+
+def _score_neutral(ctx, matches, blend, chaos, neutral):
+    mm = matches.copy()
+    mm["neutral"] = neutral
+    return evaluate(ctx, mm, blend, chaos)
+
+
+def run_finals():
+    df = pd.read_parquet(FEATURES)
+    df["date"] = pd.to_datetime(df["date"])
+    teams = sorted(set(df["team"]) | set(df["opponent"]))
+    fifa = pd.read_csv(FIFA)
+    fifa_pts = {canonical_team(t): p for t, p in zip(fifa["team"], fifa["points"])}
+    finals = df[df["source"] == "statsbomb"]
+
+    print("[fin] held-out finals backtest (exercises Stage 3 xG via xG-fit DC)\n")
+    folds = []
+    for name, a, b in FINALS_WINDOWS:
+        T, T_end = pd.Timestamp(a), pd.Timestamp(b)
+        train_feat = df[df["date"] < T]
+        test_feat = finals[(finals["date"] >= T) & (finals["date"] < T_end)]
+        if len(test_feat) == 0 or len(train_feat) == 0:
+            continue
+        train_matches = s5.reconstruct_matches(train_feat)
+        test_matches = s5.reconstruct_matches(test_feat)
+        test_teams = set(test_matches.home_team) | set(test_matches.away_team)
+        prior_finals_teams = set(finals[finals["date"] < T]["team"])
+        seen_fin = len(test_teams & prior_finals_teams)
+        frac = seen_fin / len(test_teams)
+        informative = frac >= FINALS_INFORMATIVE_FRAC
+
+        # fair comparison: neutral venue for both model and baseline
+        test_neu = test_matches.copy(); test_neu["neutral"] = True
+        base = fifa_baseline_rps(train_matches, test_neu, fifa_pts)
+
+        ctx = fit_context(train_feat, teams, default_sp())
+        dp = default_pp()
+        rps_def = _score_neutral(ctx, test_matches, dp["blend"], dp["chaos"], True)
+        rps_dc = _score_neutral(ctx, test_matches, 1.0, 0.0, True)   # pure xG-DC
+        rps_rec = evaluate(ctx, test_matches, dp["blend"], dp["chaos"])  # as-recorded venue
+
+        fold = {
+            "name": name, "window": f"[{a}, {b})",
+            "n_train": len(train_matches), "n_test": len(test_matches),
+            "n_test_teams": len(test_teams), "seen_finals": seen_fin,
+            "finals_overlap_frac": round(frac, 2), "xg_informative": informative,
+            "rps_baseline": base, "rps_default": rps_def, "rps_pure_dc": rps_dc,
+            "rps_default_recorded_venue": rps_rec,
+        }
+        folds.append(fold)
+        flag = "xG-informative" if informative else "prior-dominated"
+        print(f"[fin] {name:14} test n={len(test_matches):3d}  "
+              f"overlap {seen_fin}/{len(test_teams)} ({flag})  "
+              f"baseline={base:.4f}  model={rps_def:.4f}  pureDC={rps_dc:.4f}")
+
+    def agg(sel, key):
+        s = [f for f in folds if sel(f)]
+        if not s:
+            return None
+        v = np.array([f[key] for f in s]); n = np.array([f["n_test"] for f in s])
+        return {"fold_mean": float(v.mean()),
+                "match_weighted": float((v * n).sum() / n.sum()),
+                "n_folds": len(s), "n_matches": int(n.sum())}
+
+    keys = ["rps_baseline", "rps_default", "rps_pure_dc"]
+    aggregate = {
+        "all_folds": {k: agg(lambda f: True, k) for k in keys},
+        "xg_informative_only": {k: agg(lambda f: f["xg_informative"], k) for k in keys},
+    }
+    report = {"method": "held-out finals (tournament rolling-origin), neutral venue",
+              "folds": folds, "aggregate": aggregate}
+    (PROC / "stage7_finals.json").write_text(json.dumps(report, indent=2))
+
+    print("\n================= FINALS BACKTEST (xG model) =================")
+    for scope, label in [("all_folds", "ALL 4 folds"),
+                         ("xg_informative_only", "xG-INFORMATIVE folds only")]:
+        ag = aggregate[scope]
+        if ag["rps_baseline"] is None:
+            continue
+        bw = ag["rps_baseline"]["match_weighted"]
+        dw = ag["rps_default"]["match_weighted"]
+        cw = ag["rps_pure_dc"]["match_weighted"]
+        nf = ag["rps_baseline"]["n_folds"]; nm = ag["rps_baseline"]["n_matches"]
+        print(f"\n  {label}  ({nf} folds, {nm} matches) — match-weighted OOS RPS:")
+        print(f"    FIFA baseline       : {bw:.4f}")
+        print(f"    model (blend={s6.BLEND_W})     : {dw:.4f}   ({(bw-dw)/bw*100:+.1f}%)")
+        print(f"    model (pure xG-DC)  : {cw:.4f}   ({(bw-cw)/bw*100:+.1f}%)")
+    print(f"\n  report -> {PROC / 'stage7_finals.json'}")
+    return report
+
+
 def main():
     ap = argparse.ArgumentParser(description="Stage 07 backtest")
     ap.add_argument("--single", action="store_true",
                     help="run the reference single-split backtest instead")
+    ap.add_argument("--finals", action="store_true",
+                    help="run the held-out finals (xG) backtest")
     args = ap.parse_args()
     if args.single:
         run_single_split()
+    elif args.finals:
+        run_finals()
     else:
         run_walk_forward()
 
