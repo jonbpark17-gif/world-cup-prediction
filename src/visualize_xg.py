@@ -29,6 +29,8 @@ import matplotlib
 
 matplotlib.use("Agg")  # headless — write PNGs, never open a window
 import matplotlib.pyplot as plt
+import matplotlib.cm as cm
+from matplotlib.colors import Normalize
 from matplotlib.patches import Rectangle, Circle, Arc
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -83,32 +85,33 @@ def predict_xg(xg, pipe, x, y, **cat):
 # ---------------------------------------------------------------------------
 # pitch drawing (StatsBomb 120x80)
 # ---------------------------------------------------------------------------
-def draw_pitch(ax, line="black", lw=1.4):
-    ax.add_patch(Rectangle((0, 0), PITCH_X, PITCH_Y, fill=False, ec=line, lw=lw))
-    ax.plot([60, 60], [0, 80], color=line, lw=lw)                  # halfway line
-    ax.add_patch(Circle((60, 40), 10, fill=False, ec=line, lw=lw))  # centre circle
-    ax.plot(60, 40, marker="o", color=line, ms=3)
+def pitch_lines(ax, line="black", lw=1.4, z=2):
+    """Draw StatsBomb 120x80 markings only (no limits/axis changes)."""
+    ax.add_patch(Rectangle((0, 0), PITCH_X, PITCH_Y, fill=False, ec=line, lw=lw, zorder=z))
+    ax.plot([60, 60], [0, 80], color=line, lw=lw, zorder=z)          # halfway line
+    ax.add_patch(Circle((60, 40), 10, fill=False, ec=line, lw=lw, zorder=z))
+    ax.plot(60, 40, marker="o", color=line, ms=3, zorder=z)
     for end in ("right", "left"):
         s = 1 if end == "right" else -1
         gx = PITCH_X if end == "right" else 0.0
-        # 18-yard box (18 long, y 18..62)
-        bx = gx - s * 18
-        ax.add_patch(Rectangle((min(gx, bx), 18), 18, 44, fill=False, ec=line, lw=lw))
-        # 6-yard box (6 long, y 30..50)
-        sx = gx - s * 6
-        ax.add_patch(Rectangle((min(gx, sx), 30), 6, 20, fill=False, ec=line, lw=lw))
-        # penalty spot (12 from goal line) + arc
-        spot_x = gx - s * 12
-        ax.plot(spot_x, 40, marker="o", color=line, ms=3)
+        bx = gx - s * 18                                             # 18-yard box
+        ax.add_patch(Rectangle((min(gx, bx), 18), 18, 44, fill=False, ec=line, lw=lw, zorder=z))
+        sx = gx - s * 6                                              # 6-yard box
+        ax.add_patch(Rectangle((min(gx, sx), 30), 6, 20, fill=False, ec=line, lw=lw, zorder=z))
+        spot_x = gx - s * 12                                         # penalty spot + arc
+        ax.plot(spot_x, 40, marker="o", color=line, ms=3, zorder=z)
         t1, t2 = (308, 52) if end == "right" else (128, 232)
         ax.add_patch(Arc((spot_x, 40), 20, 20, angle=0, theta1=t1, theta2=t2,
-                         ec=line, lw=lw))
-        # goal (y 36..44) drawn just outside the goal line
-        ax.add_patch(Rectangle((gx - s * (-2) if False else min(gx, gx - s * 2), 36),
-                               2, 8, fill=False, ec=line, lw=lw))
+                         ec=line, lw=lw, zorder=z))
+        ax.add_patch(Rectangle((min(gx, gx - s * 2), 36), 2, 8, fill=False,
+                               ec=line, lw=lw, zorder=z))            # goal
+    ax.set_aspect("equal")
+
+
+def draw_pitch(ax, line="black", lw=1.4):
+    pitch_lines(ax, line=line, lw=lw)
     ax.set_xlim(-3, PITCH_X + 3)
     ax.set_ylim(-3, PITCH_Y + 3)
-    ax.set_aspect("equal")
     ax.axis("off")
 
 
@@ -116,31 +119,74 @@ def draw_pitch(ax, line="black", lw=1.4):
 # (1) heatmap
 # ---------------------------------------------------------------------------
 CONTOUR_LEVELS = [0.05, 0.10, 0.20, 0.40]
+GREEN_DARK = "#2d8659"     # mowed-stripe greens (broadcast look)
+GREEN_LIGHT = "#34965f"
+ZOOM_X0 = 60.0             # crop to the attacking half so the hot zone fills the frame
 
 
-def make_heatmap(xg, pipe, nx=240, ny=160, vmax=0.40, levels=CONTOUR_LEVELS):
+def _mowed_stripes(ax, stripe_w=7.5):
+    # Explicit base rectangle (NOT set_facecolor): axis("off") hides the axes
+    # background patch, so a facecolor would leave the figure white showing through.
+    ax.add_patch(Rectangle((0, 0), PITCH_X, PITCH_Y, facecolor=GREEN_DARK,
+                           edgecolor="none", zorder=0))
+    for i, x0 in enumerate(np.arange(0, PITCH_X, stripe_w)):
+        if i % 2 == 0:
+            ax.add_patch(Rectangle((x0, 0), stripe_w, PITCH_Y, facecolor=GREEN_LIGHT,
+                                   edgecolor="none", zorder=0.1))
+
+
+def make_heatmap(xg, pipe, nx=320, ny=220, vmax=0.40, levels=CONTOUR_LEVELS):
     xs = np.linspace(0, PITCH_X, nx)
     ys = np.linspace(0, PITCH_Y, ny)
     gx, gy = np.meshgrid(xs, ys)
     z = predict_xg(xg, pipe, gx.ravel(), gy.ravel()).reshape(gy.shape)
 
-    fig, ax = plt.subplots(figsize=(11, 7.6))
-    # cap the scale at vmax so the 0.05-0.20 band (where real shots live) is not
-    # squashed into the dark end by the lone ~0.97 on-line cell.
-    mesh = ax.pcolormesh(gx, gy, z, cmap="magma", shading="auto",
-                         vmin=0.0, vmax=vmax)
-    cs = ax.contour(gx, gy, z, levels=levels, colors="cyan", linewidths=0.9)
-    ax.clabel(cs, fmt="%.2f", fontsize=8, inline=True)
-    draw_pitch(ax, line="white", lw=1.6)
-    cbar = fig.colorbar(mesh, ax=ax, fraction=0.035, pad=0.02, extend="max")
-    cbar.set_label(f"predicted xG (open-play shot) — scale capped at {vmax:g}")
-    ax.set_title(f"Stage 3 xG model — open-play xG surface (attacking the right goal)\n"
-                 f"max cell xG = {z.max():.3f} at "
-                 f"(x={gx.ravel()[z.argmax()]:.0f}, y={gy.ravel()[z.argmax()]:.0f})  "
-                 f"| contours @ {', '.join(f'{l:g}' for l in levels)}")
-    fig.tight_layout()
+    fig, ax = plt.subplots(figsize=(9.5, 8), layout="constrained")
+
+    # 1) green broadcast pitch
+    _mowed_stripes(ax)
+
+    # 2) xG surface as a translucent RGBA overlay; near-zero is fully transparent
+    #    so the grass shows through empty areas (no black blob).
+    norm = Normalize(vmin=0.0, vmax=vmax)
+    cmap = plt.get_cmap("inferno")
+    rgba = cmap(norm(z))
+    ramp = 0.05                                  # xG over which alpha fades in
+    rgba[..., 3] = np.clip(z / ramp, 0.0, 1.0) * 0.78
+    ax.imshow(rgba, extent=[0, PITCH_X, 0, PITCH_Y], origin="lower",
+              interpolation="bilinear", zorder=1, aspect="auto")
+
+    # 3) contours with clean labelled boxes
+    cs = ax.contour(gx, gy, z, levels=levels, colors="white", linewidths=1.1,
+                    alpha=0.9, zorder=3)
+    texts = ax.clabel(cs, fmt="%.2f", fontsize=9, inline=True)
+    for t in texts:
+        t.set_color("#111111")
+        t.set_fontweight("bold")
+        t.set_bbox(dict(boxstyle="round,pad=0.18", fc="white", ec="none", alpha=0.78))
+
+    # 4) crisp white pitch lines on top
+    pitch_lines(ax, line="white", lw=2.0, z=4)
+
+    # 5) crop to the attacking half, kill spines/ticks
+    ax.set_xlim(ZOOM_X0, PITCH_X + 1.5)
+    ax.set_ylim(-1.0, PITCH_Y + 1.0)
+    ax.axis("off")
+
+    # colourbar (constrained layout reserves its space automatically)
+    sm = cm.ScalarMappable(norm=norm, cmap=cmap); sm.set_array([])
+    cbar = fig.colorbar(sm, ax=ax, fraction=0.046, pad=0.02, extend="max")
+    cbar.set_label("xG  (per-location probability)", fontsize=11)
+    cbar.outline.set_visible(False)
+
+    # titles
+    fig.suptitle("Expected Goals (xG) — Shooting Surface", fontsize=22,
+                 fontweight="bold")
+    ax.set_title("Open-play shot · per-location xG", fontsize=13, color="#555555",
+                 pad=8)
+
     EXPORTS.mkdir(parents=True, exist_ok=True)
-    fig.savefig(HEATMAP_PNG, dpi=130)
+    fig.savefig(HEATMAP_PNG, dpi=220, facecolor="white")
     plt.close(fig)
 
     flags = sanity_check(xg, pipe, z, gx, gy)
