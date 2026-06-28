@@ -103,8 +103,17 @@ def pitch_lines(ax, line="black", lw=1.4, z=2):
         t1, t2 = (308, 52) if end == "right" else (128, 232)
         ax.add_patch(Arc((spot_x, 40), 20, 20, angle=0, theta1=t1, theta2=t2,
                          ec=line, lw=lw, zorder=z))
-        ax.add_patch(Rectangle((min(gx, gx - s * 2), 36), 2, 8, fill=False,
-                               ec=line, lw=lw, zorder=z))            # goal
+        # goal: net box BEHIND the goal line (y 36..44) + thick posts on the line
+        depth = 2.6
+        back = gx + s * depth
+        ax.add_patch(Rectangle((min(gx, back), 36), depth, 8, fill=True,
+                               facecolor="white", alpha=0.16, ec=line,
+                               lw=lw + 0.6, zorder=z))
+        for yy in (38, 40, 42):                                      # net horizontals
+            ax.plot([gx, back], [yy, yy], color=line, lw=0.5, alpha=0.55, zorder=z)
+        for xx in np.linspace(min(gx, back), max(gx, back), 4)[1:-1]:  # net verticals
+            ax.plot([xx, xx], [36, 44], color=line, lw=0.5, alpha=0.55, zorder=z)
+        ax.plot([gx, gx], [36, 44], color=line, lw=lw + 1.4, zorder=z)  # posts on line
     ax.set_aspect("equal")
 
 
@@ -124,13 +133,15 @@ GREEN_LIGHT = "#34965f"
 ZOOM_X0 = 60.0             # crop to the attacking half so the hot zone fills the frame
 
 
-def _mowed_stripes(ax, stripe_w=7.5):
+def _mowed_stripes(ax, stripe_w=7.5, x_min=-5.0, x_max=PITCH_X + 6.0):
     # Explicit base rectangle (NOT set_facecolor): axis("off") hides the axes
     # background patch, so a facecolor would leave the figure white showing through.
-    ax.add_patch(Rectangle((0, 0), PITCH_X, PITCH_Y, facecolor=GREEN_DARK,
+    # Extends a little past both goal lines so the behind-goal margin stays grass.
+    ax.add_patch(Rectangle((x_min, 0), x_max - x_min, PITCH_Y, facecolor=GREEN_DARK,
                            edgecolor="none", zorder=0))
-    for i, x0 in enumerate(np.arange(0, PITCH_X, stripe_w)):
-        if i % 2 == 0:
+    start = np.floor(x_min / stripe_w) * stripe_w          # keep stripes aligned to x=0
+    for x0 in np.arange(start, x_max, stripe_w):
+        if int(round(x0 / stripe_w)) % 2 == 0:
             ax.add_patch(Rectangle((x0, 0), stripe_w, PITCH_Y, facecolor=GREEN_LIGHT,
                                    edgecolor="none", zorder=0.1))
 
@@ -142,6 +153,7 @@ def make_heatmap(xg, pipe, nx=320, ny=220, vmax=0.40, levels=CONTOUR_LEVELS):
     z = predict_xg(xg, pipe, gx.ravel(), gy.ravel()).reshape(gy.shape)
 
     fig, ax = plt.subplots(figsize=(9.5, 8), layout="constrained")
+    fig.set_facecolor(GREEN_DARK)   # surround (incl. colourbar backing) matches the pitch
 
     # 1) green broadcast pitch
     _mowed_stripes(ax)
@@ -168,25 +180,27 @@ def make_heatmap(xg, pipe, nx=320, ny=220, vmax=0.40, levels=CONTOUR_LEVELS):
     # 4) crisp white pitch lines on top
     pitch_lines(ax, line="white", lw=2.0, z=4)
 
-    # 5) crop to the attacking half, kill spines/ticks
-    ax.set_xlim(ZOOM_X0, PITCH_X + 1.5)
-    ax.set_ylim(-1.0, PITCH_Y + 1.0)
+    # 5) crop to the attacking half, extended PAST the goal line so the goalmouth
+    #    bloom sits fully inside the frame (with margin), kill spines/ticks
+    ax.set_xlim(ZOOM_X0, 124.5)
+    ax.set_ylim(-1.5, PITCH_Y + 1.5)
     ax.axis("off")
 
     # colourbar (constrained layout reserves its space automatically)
     sm = cm.ScalarMappable(norm=norm, cmap=cmap); sm.set_array([])
     cbar = fig.colorbar(sm, ax=ax, fraction=0.046, pad=0.02, extend="max")
-    cbar.set_label("xG  (per-location probability)", fontsize=11)
+    cbar.set_label("xG  (per-location probability)", fontsize=11, color="white")
+    cbar.ax.tick_params(colors="white")
     cbar.outline.set_visible(False)
 
-    # titles
+    # titles (light text on the green surround)
     fig.suptitle("Expected Goals (xG) — Shooting Surface", fontsize=22,
-                 fontweight="bold")
-    ax.set_title("Open-play shot · per-location xG", fontsize=13, color="#555555",
+                 fontweight="bold", color="white")
+    ax.set_title("Open-play shot · per-location xG", fontsize=13, color="#dceee3",
                  pad=8)
 
     EXPORTS.mkdir(parents=True, exist_ok=True)
-    fig.savefig(HEATMAP_PNG, dpi=220, facecolor="white")
+    fig.savefig(HEATMAP_PNG, dpi=220, facecolor=GREEN_DARK)
     plt.close(fig)
 
     flags = sanity_check(xg, pipe, z, gx, gy)
@@ -295,17 +309,31 @@ def reference_spots(xg, pipe, play, radius=4.0):
 def make_single(xg, pipe, x, y, **cat):
     val = float(predict_xg(xg, pipe, x, y, **cat)[0])
     ctx = {**CANON, **cat}
-    fig, ax = plt.subplots(figsize=(11, 7.6))
-    draw_pitch(ax, line="black", lw=1.4)
-    ax.scatter([x], [y], s=260, c=[val], cmap="magma", vmin=0, vmax=0.5,
-               edgecolors="black", linewidths=1.5, zorder=5)
+    fig, ax = plt.subplots(figsize=(9.5, 8), layout="constrained")
+    fig.set_facecolor(GREEN_DARK)   # same broadcast surround as the heatmap
+
+    _mowed_stripes(ax)
+    pitch_lines(ax, line="white", lw=2.0, z=4)
+
+    # shot marker coloured by xG on the same inferno scale
+    norm = Normalize(vmin=0.0, vmax=0.5)
+    cmap = plt.get_cmap("inferno")
+    ax.scatter([x], [y], s=460, c=[val], cmap=cmap, norm=norm,
+               edgecolors="white", linewidths=2.0, zorder=6)
     ax.annotate(f"xG = {val:.3f}", (x, y), textcoords="offset points",
-                xytext=(10, 10), fontsize=12, fontweight="bold")
-    ax.set_title(f"Single shot xG = {val:.3f}   at (x={x:.0f}, y={y:.0f})   "
-                 f"[{ctx['body_part']}, {ctx['shot_type']}]")
-    fig.tight_layout()
+                xytext=(12, 12), fontsize=13, fontweight="bold", color="white",
+                bbox=dict(boxstyle="round,pad=0.3", fc=GREEN_DARK, ec="white",
+                          alpha=0.85), zorder=7)
+    ax.set_xlim(-5, PITCH_X + 6)
+    ax.set_ylim(-3, PITCH_Y + 3)
+    ax.axis("off")
+
+    fig.suptitle("Single-Shot xG", fontsize=22, fontweight="bold", color="white")
+    ax.set_title(f"{ctx['body_part']} · {ctx['shot_type']} · at (x={x:.0f}, y={y:.0f})",
+                 fontsize=13, color="#dceee3", pad=8)
+
     EXPORTS.mkdir(parents=True, exist_ok=True)
-    fig.savefig(SINGLE_PNG, dpi=130)
+    fig.savefig(SINGLE_PNG, dpi=220, facecolor=GREEN_DARK)
     plt.close(fig)
     print(f"[viz] single shot ({x:.0f},{y:.0f}) xG={val:.3f} -> {SINGLE_PNG}")
     return val
