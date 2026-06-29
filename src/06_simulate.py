@@ -34,6 +34,7 @@ Input:  data/processed/team_strength.parquet, team_match_features.parquet,
 """
 
 import json
+import argparse
 from pathlib import Path
 
 import numpy as np
@@ -54,6 +55,7 @@ GOALS_RATE_CAP = 2.0       # hard cap so silo thrashings can't dominate
 # --- structural ---
 MAX_GOALS = 12         # scoreline grid truncation
 UPSET_VAR = 0.6        # tournament: extra dispersion per 400 Elo of deficit
+ET_FRACTION = 30.0 / 90.0   # extra time is 30 min -> scale the 90-min lambda down
 DEFAULT_SEED = 20260611
 
 
@@ -135,10 +137,16 @@ def marginal_pmf(lam, chaos, n=MAX_GOALS):
     return p
 
 
-def score_grid(ctx, lh, la, chaos=MATCH_CHAOS):
-    """Outer-product scoreline grid with the Dixon-Coles low-score correction."""
-    ph = marginal_pmf(lh, chaos)
-    pa = marginal_pmf(la, chaos)
+def dc_joint_grid(ctx, lh, la, chaos_home=MATCH_CHAOS, chaos_away=None, n=MAX_GOALS):
+    """Joint scoreline grid (rows = home goals, cols = away goals) with the
+    Dixon-Coles low-score correction. Marginals may carry SEPARATE overdispersion
+    per side (chaos_home/away) — the per-match Monte Carlo uses this for the
+    lower-rated-team upset variance; the closed form passes one symmetric chaos.
+    Both the closed form and the MC sample/integrate THIS grid, so they agree."""
+    if chaos_away is None:
+        chaos_away = chaos_home
+    ph = marginal_pmf(lh, chaos_home, n)
+    pa = marginal_pmf(la, chaos_away, n)
     grid = np.outer(ph, pa)
     rho = ctx["rho"]
     grid[0, 0] *= 1.0 - lh * la * rho
@@ -148,6 +156,11 @@ def score_grid(ctx, lh, la, chaos=MATCH_CHAOS):
     grid = np.clip(grid, 0.0, None)
     grid /= grid.sum()
     return grid
+
+
+def score_grid(ctx, lh, la, chaos=MATCH_CHAOS):
+    """Closed-form scoreline grid (symmetric chaos)."""
+    return dc_joint_grid(ctx, lh, la, chaos, chaos)
 
 
 def summarize(grid):
@@ -193,6 +206,129 @@ def print_prediction(r, top=7):
     for i in range(top):
         row = "".join(f"{g[i, j]*100:6.2f}" for j in range(top))
         print(f"   {i:>3} |{row}")
+
+
+# ----------------------------- per-match Monte Carlo ------------------------
+def simulate_match_single(ctx, home, away, neutral=True, knockout=False,
+                          blend=None, chaos=MATCH_CHAOS, n_sims=20000,
+                          seed=DEFAULT_SEED):
+    """Per-fixture Monte Carlo, ALONGSIDE the closed form (does not replace it).
+
+    Draws N correlated scorelines from the DC-corrected joint goal distribution
+    (the lower-rated side gets extra dispersion via UPSET_VAR). Because it samples
+    the SAME grid the closed form integrates, the 90-minute W/D/L converges to
+    predict_match within sampling noise.
+
+    For KNOCKOUTS, every level-after-90 sim is resolved so each sim yields a
+    qualifier: extra time with scaled-down lambda (ET_FRACTION), then — if still
+    level — a coin-weighted penalty shootout (Elo win probability). RNG seeded;
+    the seed is returned/logged (CLAUDE.md §4)."""
+    rng = np.random.default_rng(seed)
+    blend = effective_blend(ctx, home, away, blend)
+    lh, la = lambdas(ctx, home, away, neutral, blend)
+
+    # lower-rated side gets extra goal variance (only bites when chaos>0)
+    eh, ea = ctx["elo"][home], ctx["elo"][away]
+    ch_h = chaos * (1.0 + UPSET_VAR * max(0.0, (ea - eh) / 400.0))
+    ch_a = chaos * (1.0 + UPSET_VAR * max(0.0, (eh - ea) / 400.0))
+
+    grid = dc_joint_grid(ctx, lh, la, ch_h, ch_a)
+    ncols = grid.shape[1]
+    samp = rng.choice(grid.size, size=n_sims, p=grid.ravel())
+    gh = samp // ncols
+    ga = samp % ncols
+
+    home90, away90, draw90 = gh > ga, ga > gh, gh == ga
+    vals, counts = np.unique(samp, return_counts=True)
+    top = vals[counts.argmax()]
+    out = {
+        "p_home_90": float(home90.mean()), "p_draw_90": float(draw90.mean()),
+        "p_away_90": float(away90.mean()),
+        "xg_home": float(gh.mean()), "xg_away": float(ga.mean()),
+        "most_likely": (int(top // ncols), int(top % ncols)),
+        "ml_prob": float(counts.max() / n_sims),
+        "lambda_home": lh, "lambda_away": la, "blend": blend,
+        "ch_home": ch_h, "ch_away": ch_a,
+        "n_sims": n_sims, "seed": seed, "knockout": knockout,
+    }
+
+    if knockout:
+        qual_home = home90.copy()                 # True where home already through
+        dr = np.where(draw90)[0]
+        # extra time: scaled-down lambda, independent Poisson over the 30 min
+        eg_h = rng.poisson(lh * ET_FRACTION, dr.size)
+        eg_a = rng.poisson(la * ET_FRACTION, dr.size)
+        qual_home[dr[eg_h > eg_a]] = True
+        qual_home[dr[eg_a > eg_h]] = False
+        # still level after ET -> coin-weighted penalty shootout (Elo)
+        lvl = dr[eg_h == eg_a]
+        p_pens = 1.0 / (1.0 + 10 ** ((ea - eh) / 400.0))
+        qual_home[lvl] = rng.random(lvl.size) < p_pens
+        out["q_home"] = float(qual_home.mean())
+        out["q_away"] = float(1.0 - qual_home.mean())
+        out["resolved"] = {
+            "in_90": float((home90 | away90).mean()),
+            "in_et": float((dr.size - lvl.size) / n_sims),
+            "on_pens": float(lvl.size / n_sims),
+        }
+    return out
+
+
+def compare_single(ctx, home, away, neutral=True, knockout=False,
+                   n_sims=20000, seed=DEFAULT_SEED):
+    """Closed form vs per-match MC side by side, with a convergence check."""
+    cf = predict_match(ctx, home, away, neutral=neutral)
+    mc = simulate_match_single(ctx, home, away, neutral=neutral, knockout=knockout,
+                               n_sims=n_sims, seed=seed)
+    venue = "neutral" if neutral else f"{home} at home"
+    tag = ", knockout" if knockout else ""
+    print(f"\n=== {home} vs {away}  ({venue}{tag}) ===")
+    print(f"  blend = {cf['blend']:.2f} "
+          f"({'pure DC — both have xG' if cf['blend'] == 1.0 else 'blended'})   "
+          f"lambda: {home} {cf['lambda_home']:.2f}  {away} {cf['lambda_away']:.2f}")
+    print(f"  Monte Carlo: N={n_sims} sims, seed={seed}\n")
+
+    print(f"  {'metric':<24}{'closed-form':>13}{'MC':>13}{'diff':>10}")
+    pct = [(f"P({home} win) 90'", cf['p_home'], mc['p_home_90']),
+           ("P(draw) 90'",        cf['p_draw'], mc['p_draw_90']),
+           (f"P({away} win) 90'", cf['p_away'], mc['p_away_90'])]
+    for name, a, b in pct:
+        print(f"  {name:<24}{a*100:>12.1f}%{b*100:>12.1f}%{(b-a)*100:>+9.2f}pp")
+    for name, a, b in [(f"xG {home}", cf['xg_home'], mc['xg_home']),
+                       (f"xG {away}", cf['xg_away'], mc['xg_away'])]:
+        print(f"  {name:<24}{a:>13.3f}{b:>13.3f}{b-a:>+10.3f}")
+    cf_ml = f"{cf['most_likely'][0]}-{cf['most_likely'][1]}"
+    mc_ml = f"{mc['most_likely'][0]}-{mc['most_likely'][1]}"
+    print(f"  {'most-likely score':<24}{cf_ml:>13}{mc_ml:>13}")
+
+    # convergence check on the 90-minute W/D/L
+    maxd = max(abs(cf['p_home'] - mc['p_home_90']),
+               abs(cf['p_draw'] - mc['p_draw_90']),
+               abs(cf['p_away'] - mc['p_away_90'])) * 100
+    se = max(np.sqrt(p * (1 - p) / n_sims)
+             for p in (cf['p_home'], cf['p_draw'], cf['p_away'])) * 100
+    print(f"\n  CONVERGENCE: max |W/D/L diff| = {maxd:.2f}pp "
+          f"(~1 SE = {se:.2f}pp at N={n_sims}; bug-flag threshold = 1.0pp)")
+    if maxd > 1.0:
+        print("  !! FLAG: MC diverges from closed form by >1pp — investigate as a "
+              "possible bug, NOT a real difference.")
+    else:
+        print("  OK: MC matches closed form within sampling noise (<=1pp).")
+
+    if knockout:
+        r = mc["resolved"]
+        eh, ea = ctx['elo'][home], ctx['elo'][away]
+        p_adv = 1.0 / (1.0 + 10 ** ((ea - eh) / 400.0))
+        cf_qh = cf['p_home'] + cf['p_draw'] * p_adv
+        print(f"\n  KNOCKOUT (every sim yields a qualifier):")
+        print(f"    decided in 90'  : {r['in_90']*100:5.1f}%")
+        print(f"    decided in ET   : {r['in_et']*100:5.1f}%")
+        print(f"    decided on pens : {r['on_pens']*100:5.1f}%")
+        print(f"    EVENTUAL QUALIFIER : {home} {mc['q_home']*100:.1f}%   "
+              f"{away} {mc['q_away']*100:.1f}%")
+        print(f"    (closed-form 1-coin proxy: {home} {cf_qh*100:.1f}%   "
+              f"{away} {(1-cf_qh)*100:.1f}%)")
+    return cf, mc
 
 
 # ----------------------------- tournament MC --------------------------------
@@ -284,7 +420,24 @@ def simulate_tournament(ctx, groups, n_sims=20000, seed=DEFAULT_SEED):
 
 
 def main():
+    ap = argparse.ArgumentParser(description="Stage 06 simulation")
+    ap.add_argument("--compare", nargs=2, metavar=("HOME", "AWAY"),
+                    help="closed-form vs per-match Monte Carlo for one fixture")
+    ap.add_argument("--knockout", action="store_true",
+                    help="resolve a level-after-90 result via ET + penalty shootout")
+    ap.add_argument("--home-advantage", action="store_true",
+                    help="give HOME the venue term (default: neutral)")
+    ap.add_argument("--sims", type=int, default=20000, help="MC sims (default 20000)")
+    ap.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    args = ap.parse_args()
+
     ctx = load_context()
+    if args.compare:
+        compare_single(ctx, args.compare[0], args.compare[1],
+                       neutral=not args.home_advantage, knockout=args.knockout,
+                       n_sims=args.sims, seed=args.seed)
+        return
+
     print(f"[06_simulate] loaded {len(ctx['atk'])} teams | "
           f"BLEND_W={BLEND_W} MATCH_CHAOS={MATCH_CHAOS} "
           f"(home_adv={ctx['home_adv']:.3f}, rho={ctx['rho']:.3f})")
