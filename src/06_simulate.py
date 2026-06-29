@@ -33,6 +33,7 @@ Input:  data/processed/team_strength.parquet, team_match_features.parquet,
         strength_params.json
 """
 
+import sys
 import json
 import argparse
 from pathlib import Path
@@ -429,13 +430,29 @@ def main():
                     help="give HOME the venue term (default: neutral)")
     ap.add_argument("--sims", type=int, default=20000, help="MC sims (default 20000)")
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    ap.add_argument("--log", action="store_true",
+                    help="also append this prediction to the Excel tracking log")
+    ap.add_argument("--log-mode", choices=["closed-form", "mc"], default="closed-form",
+                    help="which mode's numbers to log (default closed-form)")
+    ap.add_argument("--stage", default="", help="competition/round label for the log")
     args = ap.parse_args()
 
     ctx = load_context()
     if args.compare:
-        compare_single(ctx, args.compare[0], args.compare[1],
-                       neutral=not args.home_advantage, knockout=args.knockout,
-                       n_sims=args.sims, seed=args.seed)
+        home, away = args.compare
+        compare_single(ctx, home, away, neutral=not args.home_advantage,
+                       knockout=args.knockout, n_sims=args.sims, seed=args.seed)
+        if args.log:   # lazy import to avoid coupling the core stage to the logger
+            import importlib.util as _il
+            _spec = _il.spec_from_file_location(
+                "log_prediction", Path(__file__).resolve().parent / "log_prediction.py")
+            _logp = _il.module_from_spec(_spec); _spec.loader.exec_module(_logp)
+            status, v = _logp.predict_and_log(
+                home, away, stage=args.stage, neutral=not args.home_advantage,
+                knockout=args.knockout, mode=args.log_mode, n_sims=args.sims,
+                seed=args.seed, s6=sys.modules[__name__], ctx=ctx)
+            verb = "logged" if status == "logged" else "duplicate (not appended)"
+            print(f"\n  [log] {verb} -> {_logp.LOG_PATH}")
         return
 
     print(f"[06_simulate] loaded {len(ctx['atk'])} teams | "
