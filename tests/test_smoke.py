@@ -8,10 +8,16 @@ pipeline fills in.
 Run:  python -m pytest tests/   (or)   python tests/test_smoke.py
 """
 
+import sys
 import importlib.util
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[1] / "src"
+# stages 04/05/07 import sibling modules (team_aliases); running a stage as a
+# script puts src/ on sys.path[0], so mirror that here for the importlib loader.
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
 STAGES = [
     "01_ingest.py", "02_clean.py", "03_xg_model.py", "04_features.py",
     "05_strength.py", "06_simulate.py", "07_evaluate.py",
