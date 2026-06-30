@@ -43,9 +43,8 @@ SHEET = "predictions"
 
 COLUMNS = [
     # inputs
-    "date", "team1", "team2", "competition_stage", "neutral", "knockout",
+    "date", "team1", "team2", "competition_stage",
     # model
-    "mode", "blend",
     "p_team1_win", "p_draw", "p_team2_win", "xg_team1", "xg_team2",
     "most_likely_score", "model_pick",
     "adv_team1_pct", "adv_team2_pct", "predicted_qualifier",
@@ -69,17 +68,17 @@ def _formulas(r):
     pick = f'{COL["model_pick"]}{r}'
     p1 = f'{COL["p_team1_win"]}{r}'
     px = f'{COL["p_draw"]}{r}'
-    ko = f'{COL["knockout"]}{r}'
     aq = f'{COL["actual_qualifier"]}{r}'
     pq = f'{COL["predicted_qualifier"]}{r}'
     return {
         # (a) did the model's most-likely result match the actual result?
         "result_correct": f'=IF({res}="","",IF({pick}={res},1,0))',
-        # (b) RPS over ordered W/D/L — identical to the backtest's rps_wdl
+        # (b) RPS over ordered W/D/L — identical to the backtest's rps_wdl;
+        #     blank until actual_result is filled, then computes.
         "rps": (f'=IF({res}="","",0.5*(({p1}-IF({res}="1",1,0))^2'
                 f'+(({p1}+{px})-IF({res}="2",0,1))^2))'),
-        # knockout only: did the predicted qualifier actually advance?
-        "qualifier_correct": f'=IF(OR({ko}<>"y",{aq}=""),"",IF({pq}={aq},1,0))',
+        # knockout only (predicted_qualifier present): did it actually advance?
+        "qualifier_correct": f'=IF(OR({pq}="",{aq}=""),"",IF({pq}={aq},1,0))',
     }
 
 
@@ -185,8 +184,6 @@ def predict_and_log(home, away, stage="", neutral=True, knockout=False,
     values = {
         "date": when or _date.today().isoformat(),
         "team1": home, "team2": away, "competition_stage": stage,
-        "neutral": "y" if neutral else "n", "knockout": "y" if knockout else "n",
-        "mode": mode_label, "blend": "pure-DC" if blend == 1.0 else "blended",
         "p_team1_win": round(p1, 4), "p_draw": round(px, 4), "p_team2_win": round(p2, 4),
         "xg_team1": round(xg1, 2), "xg_team2": round(xg2, 2),
         "most_likely_score": f"{ml[0]}-{ml[1]}", "model_pick": pick,
@@ -208,8 +205,8 @@ def show_log(path=LOG_PATH):
     wb = openpyxl.load_workbook(path)
     ws = wb[SHEET]
     print(f"\nprediction_log.xlsx  ->  sheet '{SHEET}'  ({ws.max_row - 1} rows logged)\n")
-    groups = [("INPUTS", COLUMNS[0:6]), ("MODEL OUTPUT", COLUMNS[6:18]),
-              ("FILL IN LATER", COLUMNS[18:21]), ("AUTO (formulas)", COLUMNS[21:24])]
+    groups = [("INPUTS", COLUMNS[0:4]), ("MODEL OUTPUT", COLUMNS[4:14]),
+              ("FILL IN LATER", COLUMNS[14:17]), ("AUTO (formulas)", COLUMNS[17:20])]
     for title, names in groups:
         print(f"  {title}:")
         for n in names:
@@ -222,13 +219,12 @@ def show_log(path=LOG_PATH):
         for r in range(2, ws.max_row + 1):
             g = lambda n: ws.cell(row=r, column=IDX[n]).value
             adv = ""
-            if g("knockout") == "y":
+            if g("predicted_qualifier"):
                 adv = (f"  adv {g('adv_team1_pct'):.0%}/{g('adv_team2_pct'):.0%}"
                        f" -> {g('predicted_qualifier')}")
             print(f"    {g('date')}  {g('team1')} vs {g('team2')}  [{g('competition_stage')}]"
                   f"  {g('p_team1_win'):.0%}/{g('p_draw'):.0%}/{g('p_team2_win'):.0%}"
-                  f"  ml {g('most_likely_score')}  pick {g('model_pick')}"
-                  f"  {g('mode')}/{g('blend')}{adv}")
+                  f"  ml {g('most_likely_score')}  pick {g('model_pick')}{adv}")
 
 
 def main():
@@ -261,8 +257,7 @@ def main():
               f"logged; not appended.")
     else:
         print(f"[log] logged {v['date']} {v['team1']} vs {v['team2']}  "
-              f"P={v['p_team1_win']:.1%}/{v['p_draw']:.1%}/{v['p_team2_win']:.1%}  "
-              f"{v['mode']}/{v['blend']}")
+              f"P={v['p_team1_win']:.1%}/{v['p_draw']:.1%}/{v['p_team2_win']:.1%}")
     print(f"  -> {args.path}")
 
 

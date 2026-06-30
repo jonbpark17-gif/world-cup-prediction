@@ -430,8 +430,8 @@ def main():
                     help="give HOME the venue term (default: neutral)")
     ap.add_argument("--sims", type=int, default=20000, help="MC sims (default 20000)")
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    ap.add_argument("--log", action="store_true",
-                    help="also append this prediction to the Excel tracking log")
+    ap.add_argument("--no-log", action="store_true",
+                    help="do NOT append to the Excel log (default: every --compare auto-logs)")
     ap.add_argument("--log-mode", choices=["closed-form", "mc"], default="closed-form",
                     help="which mode's numbers to log (default closed-form)")
     ap.add_argument("--stage", default="", help="competition/round label for the log")
@@ -442,7 +442,7 @@ def main():
         home, away = args.compare
         compare_single(ctx, home, away, neutral=not args.home_advantage,
                        knockout=args.knockout, n_sims=args.sims, seed=args.seed)
-        if args.log:   # lazy import to avoid coupling the core stage to the logger
+        if not args.no_log:   # every fixture prediction auto-logs (lazy import)
             import importlib.util as _il
             _spec = _il.spec_from_file_location(
                 "log_prediction", Path(__file__).resolve().parent / "log_prediction.py")
@@ -451,7 +451,7 @@ def main():
                 home, away, stage=args.stage, neutral=not args.home_advantage,
                 knockout=args.knockout, mode=args.log_mode, n_sims=args.sims,
                 seed=args.seed, s6=sys.modules[__name__], ctx=ctx)
-            verb = "logged" if status == "logged" else "duplicate (not appended)"
+            verb = "auto-logged" if status == "logged" else "duplicate (already logged)"
             print(f"\n  [log] {verb} -> {_logp.LOG_PATH}")
         return
 
