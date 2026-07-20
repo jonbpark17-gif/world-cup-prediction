@@ -7,10 +7,11 @@ first use, appended thereafter). Re-running a fixture already logged is a no-op
 
 Columns, in four groups:
   inputs        : date, team1, team2, competition_stage, neutral, knockout
-  model         : mode (closed-form/MC), blend (pure-DC/blended),
-                  P(team1)/P(draw)/P(team2), xG each side, most-likely score,
-                  model_pick (1/X/2), advancement % each side (knockout),
-                  predicted_qualifier
+  model         : P(team1)/P(draw)/P(team2), confidence (favourite's win
+                  probability — how sure the model is), xG each side,
+                  most-likely score, top3_scores (the three most probable exact
+                  scorelines with their probabilities), model_pick (1/X/2),
+                  advancement % each side (knockout), predicted_qualifier
   fill-in later : actual_score, actual_result (1/X/2), actual_qualifier
   auto-accuracy : result_correct, rps, qualifier_correct  -> Excel FORMULAS that
                   stay blank until you type the actuals, then compute themselves.
@@ -45,8 +46,9 @@ COLUMNS = [
     # inputs
     "date", "team1", "team2", "competition_stage",
     # model
-    "p_team1_win", "p_draw", "p_team2_win", "xg_team1", "xg_team2",
-    "most_likely_score", "model_pick",
+    "p_team1_win", "p_draw", "p_team2_win", "confidence",
+    "xg_team1", "xg_team2",
+    "most_likely_score", "top3_scores", "model_pick",
     "adv_team1_pct", "adv_team2_pct", "predicted_qualifier",
     # fill in later
     "actual_score", "actual_result", "actual_qualifier",
@@ -56,7 +58,8 @@ COLUMNS = [
 COL = {name: get_column_letter(i + 1) for i, name in enumerate(COLUMNS)}
 IDX = {name: i + 1 for i, name in enumerate(COLUMNS)}
 FORMULA_COLS = ["result_correct", "rps", "qualifier_correct"]
-PCT_COLS = ["p_team1_win", "p_draw", "p_team2_win", "adv_team1_pct", "adv_team2_pct"]
+PCT_COLS = ["p_team1_win", "p_draw", "p_team2_win", "confidence",
+            "adv_team1_pct", "adv_team2_pct"]
 XG_COLS = ["xg_team1", "xg_team2"]
 TEXT_COLS = ["actual_score", "actual_result", "actual_qualifier"]
 HEADER_FILL = "2D8659"   # pitch green
@@ -138,6 +141,20 @@ def append_row(values, path=LOG_PATH):
     return "logged"
 
 
+def top3_scores(grid, n=3):
+    """The n most probable exact scorelines from a closed-form joint grid
+    (rows = team1 goals, cols = team2 goals), formatted "1-1 (13%), 1-0 (11%)".
+    Uses the exact grid, not MC counts, so it's noise-free."""
+    flat = grid.ravel()
+    ncols = grid.shape[1]
+    order = flat.argsort()[::-1][:n]
+    parts = []
+    for k in order:
+        i, j = int(k // ncols), int(k % ncols)
+        parts.append(f"{i}-{j} ({flat[k] * 100:.0f}%)")
+    return ", ".join(parts)
+
+
 # ----------------------------- prediction + logging -------------------------
 def _load_s6():
     spec = importlib.util.spec_from_file_location("s6", SRC / "06_simulate.py")
@@ -180,13 +197,18 @@ def predict_and_log(home, away, stage="", neutral=True, knockout=False,
 
     pick = "1" if (p1 >= px and p1 >= p2) else ("X" if px >= p2 else "2")
     pred_q = (home if adv1 >= adv2 else away) if (knockout and adv1 is not None) else None
+    # top-3 exact scorelines from the closed-form grid (exact, no MC noise);
+    # confidence = the favourite's win probability (how sure the model is).
+    top3 = top3_scores(cf["grid"])
+    confidence = max(p1, p2)
 
     values = {
         "date": when or _date.today().isoformat(),
         "team1": home, "team2": away, "competition_stage": stage,
         "p_team1_win": round(p1, 4), "p_draw": round(px, 4), "p_team2_win": round(p2, 4),
+        "confidence": round(confidence, 4),
         "xg_team1": round(xg1, 2), "xg_team2": round(xg2, 2),
-        "most_likely_score": f"{ml[0]}-{ml[1]}", "model_pick": pick,
+        "most_likely_score": f"{ml[0]}-{ml[1]}", "top3_scores": top3, "model_pick": pick,
         "adv_team1_pct": round(adv1, 4) if adv1 is not None else None,
         "adv_team2_pct": round(adv2, 4) if adv2 is not None else None,
         "predicted_qualifier": pred_q,
@@ -205,8 +227,8 @@ def show_log(path=LOG_PATH):
     wb = openpyxl.load_workbook(path)
     ws = wb[SHEET]
     print(f"\nprediction_log.xlsx  ->  sheet '{SHEET}'  ({ws.max_row - 1} rows logged)\n")
-    groups = [("INPUTS", COLUMNS[0:4]), ("MODEL OUTPUT", COLUMNS[4:14]),
-              ("FILL IN LATER", COLUMNS[14:17]), ("AUTO (formulas)", COLUMNS[17:20])]
+    groups = [("INPUTS", COLUMNS[0:4]), ("MODEL OUTPUT", COLUMNS[4:16]),
+              ("FILL IN LATER", COLUMNS[16:19]), ("AUTO (formulas)", COLUMNS[19:22])]
     for title, names in groups:
         print(f"  {title}:")
         for n in names:

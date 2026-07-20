@@ -72,7 +72,8 @@ def default_sp():
 
 
 def default_pp():
-    return {"blend": s6.BLEND_W, "chaos": s6.MATCH_CHAOS}
+    return {"blend": s6.BLEND_W, "chaos": s6.MATCH_CHAOS,
+            "temp": getattr(s6, "WDL_TEMP", 1.0)}
 
 
 # ----------------------------- fitting on train -----------------------------
@@ -121,15 +122,27 @@ def rps_wdl(p_home, p_draw, p_away, gh, ga):
     return s / 2.0
 
 
-def evaluate(ctx, test_matches, blend, chaos, gf_rate=None, ga_rate=None):
+def sharpen(p_home, p_draw, p_away, temp):
+    """Temperature transform on the W/D/L vector (CLAUDE.md §11 sharpening lever).
+    temp<1 sharpens (favourites more confident), temp=1 is identity, temp>1 flattens.
+    A post-hoc calibration knob — does NOT touch the goal model, only the final
+    probability vector that RPS scores."""
+    if temp == 1.0:
+        return p_home, p_draw, p_away
+    p = np.clip(np.array([p_home, p_draw, p_away], dtype=float), 1e-12, None) ** (1.0 / temp)
+    p /= p.sum()
+    return float(p[0]), float(p[1]), float(p[2])
+
+
+def evaluate(ctx, test_matches, blend, chaos, gf_rate=None, ga_rate=None, temp=1.0):
     if gf_rate is not None:
         ctx = {**ctx, "gf_rate": gf_rate, "ga_rate": ga_rate}
     tot = 0.0
     for r in test_matches.itertuples(index=False):
         pred = s6.predict_match(ctx, r.home_team, r.away_team,
                                 neutral=bool(r.neutral), blend=blend, chaos=chaos)
-        tot += rps_wdl(pred["p_home"], pred["p_draw"], pred["p_away"],
-                       r.home_goals, r.away_goals)
+        ph, pdw, pa = sharpen(pred["p_home"], pred["p_draw"], pred["p_away"], temp)
+        tot += rps_wdl(ph, pdw, pa, r.home_goals, r.away_goals)
     return tot / len(test_matches)
 
 
@@ -166,7 +179,10 @@ def fifa_baseline_rps(train_matches, test_matches, fifa_pts):
 # ----------------------------- tuning ---------------------------------------
 PHASE_A = {"goals_pseudo": [3.0, 10.0, 20.0],
            "blend": [0.4, 0.7, 1.0],
-           "chaos": [0.0, 0.05]}
+           "chaos": [0.0, 0.05],
+           # W/D/L sharpening temperature (CLAUDE.md §11). 1.0 = identity (must be
+           # in the grid so the tuner can decline to sharpen); <1 sharpens.
+           "temp": [1.0, 0.85, 0.7, 0.55]}
 PHASE_B = {"fifa_weight": [0.6, 0.85, 0.95],
            "shrink": [8.0, 20.0, 40.0],
            "halflife": [365.0, 540.0, 900.0]}
@@ -182,17 +198,20 @@ def tune(fit_feat, val_matches, teams):
     ctx = fit_context(fit_feat, teams, sp)
     mu = ctx["mu"]
 
-    best = {"rps": evaluate(ctx, val_matches, pp["blend"], pp["chaos"]),
-            "blend": pp["blend"], "chaos": pp["chaos"], "goals_pseudo": sp["goals_pseudo"]}
+    best = {"rps": evaluate(ctx, val_matches, pp["blend"], pp["chaos"], temp=pp["temp"]),
+            "blend": pp["blend"], "chaos": pp["chaos"], "goals_pseudo": sp["goals_pseudo"],
+            "temp": pp["temp"]}
     for gp in PHASE_A["goals_pseudo"]:
         gf, ga = goal_rates(fit_feat, mu, gp)
         gf = {t: gf.get(t, 1.0) for t in teams}; ga = {t: ga.get(t, 1.0) for t in teams}
         for blend in PHASE_A["blend"]:
             for chaos in PHASE_A["chaos"]:
-                r = evaluate(ctx, val_matches, blend, chaos, gf, ga)
-                if r < best["rps"]:
-                    best = {"rps": r, "blend": blend, "chaos": chaos, "goals_pseudo": gp}
-    pp = {"blend": best["blend"], "chaos": best["chaos"]}
+                for temp in PHASE_A["temp"]:
+                    r = evaluate(ctx, val_matches, blend, chaos, gf, ga, temp=temp)
+                    if r < best["rps"]:
+                        best = {"rps": r, "blend": blend, "chaos": chaos,
+                                "goals_pseudo": gp, "temp": temp}
+    pp = {"blend": best["blend"], "chaos": best["chaos"], "temp": best["temp"]}
     sp["goals_pseudo"] = best["goals_pseudo"]
 
     best_rps = best["rps"]
@@ -202,7 +221,7 @@ def tune(fit_feat, val_matches, teams):
             if v == sp[key]:
                 continue
             ctx_t = fit_context(fit_feat, teams, {**sp, key: v})
-            r = evaluate(ctx_t, val_matches, pp["blend"], pp["chaos"])
+            r = evaluate(ctx_t, val_matches, pp["blend"], pp["chaos"], temp=pp["temp"])
             if r < local_rps:
                 local_rps, local_best = r, v
         sp[key] = local_best; best_rps = local_rps
@@ -242,7 +261,8 @@ def walk_forward(df, teams, fifa_pts):
         if len(inner_val) >= MIN_INNER_VAL and len(inner_fit) > 0:
             sp, pp = tune(inner_fit, inner_val, teams)
             ctx_tuned = fit_context(train_feat, teams, sp)   # refit on FULL pool
-            rps_tuned = evaluate(ctx_tuned, test_matches, pp["blend"], pp["chaos"])
+            rps_tuned = evaluate(ctx_tuned, test_matches, pp["blend"], pp["chaos"],
+                                 temp=pp["temp"])
             tuned_ok = True
         else:
             sp, pp = default_sp(), default_pp()
@@ -253,12 +273,14 @@ def walk_forward(df, teams, fifa_pts):
             "origin": str(T.date()), "test_window": f"[{T.date()}, {T_end.date()})",
             "n_train": len(train_matches), "n_inner_val": len(inner_val), "n_test": n_test,
             "rps_baseline": base, "rps_default": rps_def, "rps_tuned": rps_tuned,
-            "tuned_constants": {**sp, "blend_w": pp["blend"], "match_chaos": pp["chaos"]},
+            "tuned_constants": {**sp, "blend_w": pp["blend"], "match_chaos": pp["chaos"],
+                                "wdl_temp": pp["temp"]},
             "tuned": tuned_ok,
         }
         folds.append(fold)
         print(f"[wf] origin {T.date()}  test n={n_test:4d}  "
               f"baseline={base:.4f}  default={rps_def:.4f}  tuned={rps_tuned:.4f}"
+              f"  [temp={pp['temp']}]"
               + ("" if tuned_ok else "  (inner-val too small; tuned=default)"))
     return folds
 
