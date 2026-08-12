@@ -20,9 +20,14 @@ import sys
 import time
 import argparse
 from pathlib import Path
+from typing import Any
 
 import requests
 import pandas as pd
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parent
+load_dotenv(ROOT / ".env")
 
 KEY = os.environ.get("SPORTRADAR_KEY")
 if not KEY:
@@ -30,9 +35,19 @@ if not KEY:
 
 ACCESS = "trial"
 BASE = f"https://api.sportradar.com/soccer/{ACCESS}/v4/en"
-OUT = Path("data/processed/team_match_sportradar.parquet")
+OUT = ROOT / "data" / "processed" / "team_match_sportradar.parquet"
 DELAY = 1.5
 PAGE_SIZE = 100
+
+TARGET_COMPETITIONS = [
+    ("UEFA", "sr:competition:11"),
+    ("CONMEBOL", "sr:competition:295"),
+    ("CAF", "sr:competition:13"),
+    ("CONCACAF", "sr:competition:14"),
+    ("AFC Asian", "sr:competition:308"),
+    ("OFC", "sr:competition:309"),
+    ("Inter-Confederation Playoffs", "sr:competition:20434"),
+]
 
 # team-total stat fields we keep from each match
 STAT_FIELDS = [
@@ -43,17 +58,54 @@ STAT_FIELDS = [
 
 
 def get_json(url, params=None):
-    params = dict(params or {}); params["api_key"] = KEY
+    params = dict(params or {})
+    headers = {"x-api-key": KEY}
     for attempt in range(5):
-        r = requests.get(url, params=params, timeout=30)
+        r = requests.get(url, params=params, headers=headers, timeout=30)
         if r.status_code == 429:
             wait = 5 * (attempt + 1)
-            print(f"  429 rate limited, sleeping {wait}s"); time.sleep(wait); continue
+            print(f"  429 rate limited, sleeping {wait}s")
+            time.sleep(wait)
+            continue
         if r.status_code == 403:
             sys.exit("403 Forbidden — trial entitlement issue. Stopping.")
         r.raise_for_status()
         return r.json(), r.headers
     raise RuntimeError(f"Repeated 429s: {url}")
+
+
+def resolve_competition_season(competition_id: str) -> tuple[str, str | None]:
+    """Resolve the competition's 2026-cycle season id."""
+    url = f"{BASE}/competitions/{competition_id}/seasons.json"
+    data, _ = get_json(url)
+    seasons = data.get("seasons") or data.get("items") or data.get("results") or []
+    if not isinstance(seasons, list):
+        seasons = []
+
+    def season_year(value: Any) -> int | None:
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str):
+            digits = [int(token) for token in value.split() if token.isdigit()]
+            return digits[0] if digits else None
+        return None
+
+    def season_label(season: dict[str, Any]) -> str:
+        return str(season.get("name") or season.get("season_name") or season.get("id") or "")
+
+    exact_2026 = [s for s in seasons if isinstance(s, dict) and ("2026" in season_label(s) or season_year(s.get("year")) == 2026 or season_year(s.get("start_year")) == 2026 or season_year(s.get("end_year")) == 2026)]
+    if exact_2026:
+        season = exact_2026[0]
+        return season_label(season), str(season.get("id") or season.get("season_id") or "")
+
+    latest = max(
+        (s for s in seasons if isinstance(s, dict)),
+        key=lambda s: max([season_year(s.get(k)) or 0 for k in ("year", "start_year", "end_year")]),
+        default=None,
+    )
+    if latest is None:
+        return competition_id, None
+    return season_label(latest), str(latest.get("id") or latest.get("season_id") or "")
 
 
 def fetch_summaries(season_id):
@@ -117,26 +169,56 @@ def flatten(summary):
     return rows
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("season_id")
-    args = ap.parse_args()
-
-    print(f"Fetching summaries for {args.season_id} ...")
-    summaries = fetch_summaries(args.season_id)
+def process_season(season_id: str, confederation: str | None = None):
+    print(f"Fetching summaries for {season_id} ...")
+    summaries = fetch_summaries(season_id)
     print(f"  {len(summaries)} matches returned")
 
     rows = [r for s in summaries for r in flatten(s)]
     df = pd.DataFrame(rows)
     print(f"  flattened to {len(df)} team-match rows")
 
+    if confederation:
+        stat_fields_present = any(
+            pd.notna(df[field]).any() for field in STAT_FIELDS if field in df.columns
+        )
+        if not stat_fields_present:
+            print(f"  WARNING: {confederation} returned no populated stat fields")
+
     OUT.parent.mkdir(parents=True, exist_ok=True)
     if OUT.exists():
         prev = pd.read_parquet(OUT)
         df = pd.concat([prev, df]).drop_duplicates(
-            subset=["match_id", "team_id"], keep="last")
+            subset=["match_id", "team_id"], keep="last"
+        )
     df.to_parquet(OUT, index=False)
     print(f"Saved {len(df)} total rows -> {OUT}")
+    return len(summaries), len(df)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("season_id", nargs="?", help="single season id to ingest")
+    args = ap.parse_args()
+
+    if args.season_id:
+        process_season(args.season_id)
+        return
+
+    print("Resolving 2026-cycle seasons for target competitions...")
+    match_counts: dict[str, int] = {}
+    for confederation, competition_id in TARGET_COMPETITIONS:
+        label, season_id = resolve_competition_season(competition_id)
+        print(f"{confederation}: competition={competition_id} -> season '{label}' id={season_id}")
+        if not season_id:
+            print("  no season id found; skipping")
+            continue
+        match_count, _ = process_season(season_id, confederation=confederation)
+        match_counts[confederation] = match_count
+
+    print("\nMatch counts per confederation:")
+    for confederation, count in match_counts.items():
+        print(f"  {confederation}: {count} matches")
 
 
 if __name__ == "__main__":
